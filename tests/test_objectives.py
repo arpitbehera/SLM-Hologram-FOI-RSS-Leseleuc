@@ -3,6 +3,7 @@ import dataclasses
 import numpy as np
 import pytest
 
+from foitweezers.design import design_cgh, initial_phase
 from foitweezers.forward import make_aperture
 from foitweezers.losses import prepared_cost_grad, rss_cost_grad
 from foitweezers.objectives import (
@@ -345,3 +346,123 @@ def test_legacy_rss_uses_explicit_incident_power():
     )
     assert value == pytest.approx(scaled_value)
     assert np.max(np.abs(gradient - scaled_gradient)) < 1e-10
+
+
+def test_legacy_calls_equal_zero_weight_specs():
+    n, oversample = 16, 2
+    amp = make_aperture(n, radius_px=6)
+    target, _, _ = square_lattice_target(
+        n * oversample,
+        4,
+        n_spots=2,
+    )
+    phase0 = initial_phase(n, 8)
+    legacy = design_cgh(
+        target,
+        amp,
+        oversample,
+        method="FOI",
+        phase0=phase0,
+        iters=4,
+    )
+    structured = design_cgh(
+        target,
+        amp,
+        oversample,
+        objective=ObjectiveSpec(base="FOI"),
+        phase0=phase0,
+        iters=4,
+    )
+    assert np.array_equal(legacy, structured)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {
+            "method": "FOI",
+            "objective": ObjectiveSpec(base="FOI"),
+        },
+        {
+            "objective": ObjectiveSpec(base="FOI"),
+            "stages": [
+                ObjectiveStage(
+                    ObjectiveSpec(base="RSS"),
+                    2,
+                )
+            ],
+        },
+        {
+            "method": "RSS",
+            "stages": [
+                ObjectiveStage(
+                    ObjectiveSpec(base="RSS"),
+                    2,
+                )
+            ],
+        },
+    ],
+)
+def test_public_selectors_are_mutually_exclusive(kwargs):
+    amp = make_aperture(8, radius_px=3)
+    target, _, _ = square_lattice_target(16, 4, n_spots=1)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        design_cgh(target, amp, 2, **kwargs)
+
+
+def test_stages_use_declared_iterations_and_continuous_phase():
+    n, oversample = 12, 2
+    amp = make_aperture(n, radius_px=5)
+    target, _, _ = square_lattice_target(
+        24,
+        4,
+        n_spots=2,
+    )
+    phase, info = design_cgh(
+        target,
+        amp,
+        oversample,
+        stages=[
+            ObjectiveStage(ObjectiveSpec(base="RSS"), 2),
+            ObjectiveStage(ObjectiveSpec(base="FOI"), 3),
+        ],
+        seed=2,
+        return_info=True,
+    )
+    assert phase.shape == amp.shape
+    assert [
+        stage["requested_iterations"] for stage in info["stages"]
+    ] == [2, 3]
+    assert (
+        info["objective_gradient_evaluations"] >= info["nit"]
+    )
+    assert (
+        info["forward_ffts"]
+        == info["objective_gradient_evaluations"]
+    )
+    assert (
+        info["inverse_ffts"]
+        == info["objective_gradient_evaluations"]
+    )
+
+
+def test_legacy_zero_iterations_still_returns_phase0():
+    n, oversample = 12, 2
+    amp = make_aperture(n, radius_px=5)
+    target, _, _ = square_lattice_target(
+        24,
+        4,
+        n_spots=2,
+    )
+    phase0 = initial_phase(n, 7)
+    phase, info = design_cgh(
+        target,
+        amp,
+        oversample,
+        method="RSS",
+        phase0=phase0,
+        iters=0,
+        return_info=True,
+    )
+    assert np.array_equal(phase, np.mod(phase0, 2 * np.pi))
+    assert info["nit"] == 0
