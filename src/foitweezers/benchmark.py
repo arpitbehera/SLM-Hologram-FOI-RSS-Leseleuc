@@ -2,13 +2,37 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+import resource
+import time
+from dataclasses import asdict, dataclass, replace
 from itertools import product
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
-from .objectives import ObjectiveSpec, ObjectiveStage
+from .design import _design_scipy, design_cgh, initial_phase
+from .forward import make_aperture, reproduce_intensity
+from .metrics import (
+    evaluate,
+    evaluate_objective_metrics,
+)
+from .objectives import (
+    ObjectiveSpec,
+    ObjectiveStage,
+    PatternROI,
+    SpotAperture,
+    TargetRegions,
+    _prepare_point_ablation,
+    build_pattern_roi,
+    build_target_regions,
+    calibrate_spot_aperture,
+)
+from .targets import (
+    square_lattice_target,
+    triangular_lattice_target,
+)
 
 BOOTSTRAP_SEED = 20260722
 COSINE_MARGIN = 0.01
@@ -123,6 +147,30 @@ class BenchmarkCase:
             raise ValueError(
                 "benchmark iterations must be nonnegative"
             )
+
+
+@dataclass(frozen=True)
+class ResolvedBenchmarkCase:
+    case: BenchmarkCase
+    amplitude: np.ndarray
+    target: np.ndarray
+    positions: tuple[tuple[int, int], ...]
+    calibration_id: str
+    geometry_id: str
+    phase0: np.ndarray
+    phase0_checksum: str
+    primary_regions: TargetRegions
+    spot_75_regions: TargetRegions
+    spot_125_regions: TargetRegions
+    guard_75_regions: TargetRegions
+    guard_125_regions: TargetRegions
+
+
+@dataclass(frozen=True)
+class ResolvedProtocol:
+    cases: tuple[ResolvedBenchmarkCase, ...]
+    calibrations: Mapping[str, Mapping[str, object]]
+    geometries: Mapping[str, Mapping[str, object]]
 
 
 def _weight_label(value: float) -> str:
@@ -389,6 +437,628 @@ def confirmation_cases(
                     )
                 )
     return tuple(cases)
+
+
+def tiny_screening_cases() -> tuple[BenchmarkCase, ...]:
+    return tuple(
+        _make_case(
+            phase="screening",
+            n=16,
+            oversample=2,
+            lattice="square",
+            square_side=2,
+            triangular_radius=None,
+            nominal_spacing=1.8,
+            seed=0,
+            iterations=2,
+            candidate=candidate,
+        )
+        for candidate in screening_candidates()
+    )
+
+
+def tiny_confirmation_cases(
+    selected: Sequence[str],
+) -> tuple[BenchmarkCase, ...]:
+    selected = tuple(selected)
+    if len(selected) > 3:
+        raise ValueError(
+            "confirmation accepts at most three selected candidates"
+        )
+    by_identity = {
+        candidate.identity: candidate
+        for candidate in screening_candidates()
+    }
+    if any(
+        identity not in by_identity
+        or not by_identity[identity].selectable
+        for identity in selected
+    ):
+        raise ValueError(
+            "tiny confirmation received invalid candidate"
+        )
+    candidates = (
+        by_identity["FOI"],
+        by_identity["RSS"],
+        *(by_identity[identity] for identity in selected),
+    )
+    return tuple(
+        _make_case(
+            phase="confirmation",
+            n=16,
+            oversample=2,
+            lattice="square",
+            square_side=2,
+            triangular_radius=None,
+            nominal_spacing=1.8,
+            seed=100,
+            iterations=2,
+            candidate=candidate,
+        )
+        for candidate in candidates
+    )
+
+
+def objective_spec_record(spec: ObjectiveSpec):
+    return {
+        "base": spec.base,
+        "efficiency_weight": spec.efficiency_weight,
+        "imbalance_weight": spec.imbalance_weight,
+        "guard_weight": spec.guard_weight,
+        "efficiency_floor": spec.efficiency_floor,
+    }
+
+
+def candidate_record(candidate: ObjectiveCandidate):
+    return {
+        "identity": candidate.identity,
+        "label": candidate.label,
+        "objective": (
+            objective_spec_record(candidate.objective)
+            if candidate.objective is not None
+            else None
+        ),
+        "stages": [
+            {
+                "objective": objective_spec_record(
+                    stage.objective
+                ),
+                "iterations": stage.iterations,
+            }
+            for stage in candidate.stages
+        ],
+        "point_ablation": candidate.point_ablation,
+        "selectable": candidate.selectable,
+    }
+
+
+def benchmark_case_record(case: BenchmarkCase):
+    values = asdict(case)
+    values["candidate"] = candidate_record(case.candidate)
+    return values
+
+
+def _canonical_sha256(value) -> str:
+    payload = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=True,
+    ).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _array_sha256(values: np.ndarray) -> str:
+    contiguous = np.ascontiguousarray(values)
+    return hashlib.sha256(contiguous.tobytes()).hexdigest()
+
+
+def _calibration_record(
+    aperture: SpotAperture,
+    *,
+    n: int,
+    oversample: int,
+    illumination: str,
+):
+    return {
+        "n": n,
+        "oversample": oversample,
+        "illumination": illumination,
+        "w0_px": aperture.w0_px,
+        "w0_over_rA": aperture.w0_over_rA,
+        "half_width_px": aperture.half_width_px,
+        "fit_method": aperture.fit_method,
+        "fit_nrmse": aperture.fit_nrmse,
+        "fit_r2": aperture.fit_r2,
+        "fit_width_bound_fraction": (
+            aperture.fit_width_bound_fraction
+        ),
+        "fit_parameters": aperture.fit_parameters,
+        "fit_bounds": aperture.fit_bounds,
+    }
+
+
+def _target_for_case(case: BenchmarkCase):
+    m = case.n * case.oversample
+    if case.lattice == "square":
+        target, positions, spacing_int = (
+            square_lattice_target(
+                m,
+                case.nominal_spacing * case.oversample,
+                n_spots=case.square_side,
+            )
+        )
+    else:
+        target, positions, spacing_int = (
+            triangular_lattice_target(
+                m,
+                case.nominal_spacing * case.oversample,
+                radius=case.triangular_radius,
+            )
+        )
+    if spacing_int != case.spacing_int:
+        raise ValueError(
+            "resolved target spacing differs from benchmark case"
+        )
+    return (
+        np.asarray(target, dtype=np.float64),
+        tuple(positions),
+    )
+
+
+def _geometry_record(
+    case,
+    positions,
+    calibration_id,
+    primary,
+    spot_75,
+    spot_125,
+    guard_75,
+    guard_125,
+):
+    return {
+        "scenario": case.scenario,
+        "shape": list(primary.shape),
+        "positions": [list(position) for position in positions],
+        "calibration_id": calibration_id,
+        "pattern_roi": list(primary.pattern_roi.bounds),
+        "primary_guard_radius_px": primary.guard_radius_px,
+        "primary_spot_half_width_px": (
+            primary.spot_aperture.half_width_px
+        ),
+        "region_counts": {
+            "primary_spot": int(
+                primary.spot_indices_centered.size
+            ),
+            "primary_guard": int(
+                primary.guard_indices_centered.size
+            ),
+            "spot_75": int(
+                spot_75.spot_indices_centered.size
+            ),
+            "spot_125": int(
+                spot_125.spot_indices_centered.size
+            ),
+            "guard_75": int(
+                guard_75.guard_indices_centered.size
+            ),
+            "guard_125": int(
+                guard_125.guard_indices_centered.size
+            ),
+        },
+    }
+
+
+def resolve_protocol(
+    cases: Sequence[BenchmarkCase],
+    *,
+    illumination: str = "gaussian",
+) -> ResolvedProtocol:
+    cases = tuple(cases)
+    if not cases:
+        raise ValueError(
+            "benchmark protocol must contain at least one case"
+        )
+    if illumination not in {"gaussian", "tophat"}:
+        raise ValueError(
+            "illumination must be gaussian or tophat"
+        )
+    amplitude_cache = {}
+    calibration_cache = {}
+    calibration_records = {}
+    geometry_cache = {}
+    geometry_records = {}
+    phase_cache = {}
+    resolved_cases = []
+
+    for case in cases:
+        optical_key = (
+            case.n,
+            case.oversample,
+            illumination,
+        )
+        if optical_key not in amplitude_cache:
+            radius = 0.45 * case.n
+            amplitude = make_aperture(
+                case.n,
+                radius_px=radius,
+                profile=illumination,
+                gauss_radius_px=(
+                    radius
+                    if illumination == "gaussian"
+                    else None
+                ),
+            )
+            amplitude = np.asarray(
+                amplitude,
+                dtype=np.float64,
+            )
+            amplitude.flags.writeable = False
+            aperture = calibrate_spot_aperture(
+                amplitude,
+                case.oversample,
+            )
+            record = _calibration_record(
+                aperture,
+                n=case.n,
+                oversample=case.oversample,
+                illumination=illumination,
+            )
+            calibration_id = (
+                f"cal-{_canonical_sha256(record)[:16]}"
+            )
+            amplitude_cache[optical_key] = amplitude
+            calibration_cache[optical_key] = (
+                aperture,
+                calibration_id,
+            )
+            calibration_records[calibration_id] = record
+        amplitude = amplitude_cache[optical_key]
+        aperture, calibration_id = calibration_cache[
+            optical_key
+        ]
+
+        geometry_key = (
+            case.scenario,
+            calibration_id,
+        )
+        if geometry_key not in geometry_cache:
+            target, positions = _target_for_case(case)
+            target.flags.writeable = False
+            airy_radius = (
+                aperture.w0_px / aperture.w0_over_rA
+            )
+            pattern_roi = build_pattern_roi(
+                target.shape,
+                positions,
+                margin_px=airy_radius,
+            )
+            primary = build_target_regions(
+                target.shape,
+                positions,
+                aperture,
+                airy_radius,
+                pattern_roi,
+            )
+            spot_75 = build_target_regions(
+                target.shape,
+                positions,
+                aperture.scaled(0.75),
+                airy_radius,
+                pattern_roi,
+            )
+            spot_125 = build_target_regions(
+                target.shape,
+                positions,
+                aperture.scaled(1.25),
+                airy_radius,
+                pattern_roi,
+            )
+            guard_75 = build_target_regions(
+                target.shape,
+                positions,
+                aperture,
+                airy_radius * 0.75,
+                pattern_roi,
+            )
+            guard_125 = build_target_regions(
+                target.shape,
+                positions,
+                aperture,
+                airy_radius * 1.25,
+                pattern_roi,
+            )
+            geometry_record = _geometry_record(
+                case,
+                positions,
+                calibration_id,
+                primary,
+                spot_75,
+                spot_125,
+                guard_75,
+                guard_125,
+            )
+            geometry_id = (
+                f"geo-{_canonical_sha256(geometry_record)[:16]}"
+            )
+            geometry_cache[geometry_key] = (
+                target,
+                positions,
+                geometry_id,
+                primary,
+                spot_75,
+                spot_125,
+                guard_75,
+                guard_125,
+            )
+            geometry_records[geometry_id] = geometry_record
+        (
+            target,
+            positions,
+            geometry_id,
+            primary,
+            spot_75,
+            spot_125,
+            guard_75,
+            guard_125,
+        ) = geometry_cache[geometry_key]
+
+        phase_key = (*optical_key, case.seed)
+        if phase_key not in phase_cache:
+            phase0 = np.asarray(
+                initial_phase(case.n, case.seed),
+                dtype=np.float64,
+            )
+            phase0.flags.writeable = False
+            phase_cache[phase_key] = (
+                phase0,
+                _array_sha256(phase0),
+            )
+        phase0, phase0_checksum = phase_cache[phase_key]
+        resolved_cases.append(
+            ResolvedBenchmarkCase(
+                case=case,
+                amplitude=amplitude,
+                target=target,
+                positions=positions,
+                calibration_id=calibration_id,
+                geometry_id=geometry_id,
+                phase0=phase0,
+                phase0_checksum=phase0_checksum,
+                primary_regions=primary,
+                spot_75_regions=spot_75,
+                spot_125_regions=spot_125,
+                guard_75_regions=guard_75,
+                guard_125_regions=guard_125,
+            )
+        )
+    return ResolvedProtocol(
+        cases=tuple(resolved_cases),
+        calibrations=calibration_records,
+        geometries=geometry_records,
+    )
+
+
+def _with_regions(
+    spec: ObjectiveSpec,
+    regions: TargetRegions,
+) -> ObjectiveSpec:
+    return replace(spec, regions=regions)
+
+
+def _scaled_stages(
+    stages: Sequence[ObjectiveStage],
+    total_iterations: int,
+    regions: TargetRegions,
+) -> tuple[ObjectiveStage, ...]:
+    if total_iterations < len(stages):
+        raise ValueError(
+            "staged benchmark needs at least one iteration per stage"
+        )
+    declared_total = sum(stage.iterations for stage in stages)
+    allocations = [
+        max(
+            1,
+            int(
+                round(
+                    total_iterations
+                    * stage.iterations
+                    / declared_total
+                )
+            ),
+        )
+        for stage in stages
+    ]
+    allocations[-1] += total_iterations - sum(allocations)
+    if allocations[-1] < 1:
+        raise ValueError(
+            "scaled stage allocation is not positive"
+        )
+    return tuple(
+        ObjectiveStage(
+            _with_regions(stage.objective, regions),
+            iterations,
+        )
+        for stage, iterations in zip(stages, allocations)
+    )
+
+
+def run_resolved_case(
+    resolved: ResolvedBenchmarkCase,
+):
+    case = resolved.case
+    candidate = case.candidate
+    amp = resolved.amplitude
+    target = resolved.target
+    phase0 = resolved.phase0.copy()
+    start = time.perf_counter()
+
+    if candidate.point_ablation:
+        prepared = _prepare_point_ablation(
+            target,
+            amp,
+            case.oversample,
+            "natural",
+        )
+        phase, info = _design_scipy(
+            phase0,
+            amp,
+            prepared,
+            case.oversample,
+            case.iterations,
+        )
+        phase = np.mod(phase, 2 * np.pi)
+    elif candidate.stages:
+        stages = _scaled_stages(
+            candidate.stages,
+            case.iterations,
+            resolved.primary_regions,
+        )
+        phase, info = design_cgh(
+            target,
+            amp,
+            case.oversample,
+            stages=stages,
+            phase0=phase0,
+            backend="scipy",
+            return_info=True,
+        )
+    else:
+        objective = _with_regions(
+            candidate.objective,
+            resolved.primary_regions,
+        )
+        phase, info = design_cgh(
+            target,
+            amp,
+            case.oversample,
+            objective=objective,
+            phase0=phase0,
+            iters=case.iterations,
+            backend="scipy",
+            return_info=True,
+        )
+
+    intensity = reproduce_intensity(
+        phase,
+        amp,
+        case.oversample,
+        shift=True,
+    )
+    incident_power = float(np.sum(np.abs(amp) ** 2))
+    primary = evaluate_objective_metrics(
+        intensity,
+        resolved.primary_regions,
+        incident_power,
+    )
+    narrow = evaluate_objective_metrics(
+        intensity,
+        resolved.spot_75_regions,
+        incident_power,
+    )
+    wide = evaluate_objective_metrics(
+        intensity,
+        resolved.spot_125_regions,
+        incident_power,
+    )
+    guard_narrow = evaluate_objective_metrics(
+        intensity,
+        resolved.guard_75_regions,
+        incident_power,
+    )
+    guard_wide = evaluate_objective_metrics(
+        intensity,
+        resolved.guard_125_regions,
+        incident_power,
+    )
+    target_norm = target / np.linalg.norm(target)
+    intensity_norm = intensity / np.linalg.norm(intensity)
+    cosine_similarity = float(
+        np.sum(target_norm * intensity_norm)
+    )
+    target_probability = target / np.sum(target)
+    rss_cost = float(
+        np.sum(
+            (
+                intensity / incident_power
+                - target_probability
+            )
+            ** 2
+        )
+    )
+    legacy = evaluate(
+        intensity,
+        resolved.positions,
+        case.spacing_int,
+        n_spots=(
+            case.square_side
+            if case.square_side is not None
+            else 1
+        ),
+        lattice=case.lattice,
+    )
+    elapsed = time.perf_counter() - start
+    peak_cpu_bytes = int(
+        resource.getrusage(
+            resource.RUSAGE_SELF
+        ).ru_maxrss
+        * 1024
+    )
+    peak_gpu_bytes = 0
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            peak_gpu_bytes = int(
+                torch.cuda.max_memory_allocated()
+            )
+    except ImportError:
+        pass
+    return {
+        "phase": case.phase,
+        "scenario": case.scenario,
+        "lattice": case.lattice,
+        "square_side": case.square_side,
+        "triangular_radius": case.triangular_radius,
+        "site_count": case.site_count,
+        "nominal_spacing": case.nominal_spacing,
+        "spacing_int": case.spacing_int,
+        "resolved_spacing": case.resolved_spacing,
+        "objective": candidate.identity,
+        "seed": case.seed,
+        "calibration_id": resolved.calibration_id,
+        "geometry_id": resolved.geometry_id,
+        "phase0_checksum": resolved.phase0_checksum,
+        "cosine_similarity": cosine_similarity,
+        "rss_cost": rss_cost,
+        "pattern_efficiency": primary[
+            "pattern_efficiency"
+        ],
+        "trap_efficiency": primary["trap_efficiency"],
+        "trap_efficiency_75": narrow["trap_efficiency"],
+        "trap_efficiency_125": wide["trap_efficiency"],
+        "disjoint_uniformity": primary[
+            "disjoint_uniformity"
+        ],
+        "guard_power": primary["guard_power"],
+        "guard_power_75": guard_narrow["guard_power"],
+        "guard_power_125": guard_wide["guard_power"],
+        "vp_ratio": legacy["vp_ratio"],
+        "legacy_efficiency": legacy["efficiency"],
+        "legacy_uniformity": legacy["uniformity"],
+        "optimizer_iterations": info["nit"],
+        "objective_gradient_evaluations": info[
+            "objective_gradient_evaluations"
+        ],
+        "forward_ffts": info["forward_ffts"],
+        "inverse_ffts": info["inverse_ffts"],
+        "wall_seconds": elapsed,
+        "peak_cpu_bytes": peak_cpu_bytes,
+        "peak_gpu_bytes": peak_gpu_bytes,
+        "history": [
+            float(value) for value in info["history"]
+        ],
+    }
 
 
 SCREENING_SCENARIOS = tuple(

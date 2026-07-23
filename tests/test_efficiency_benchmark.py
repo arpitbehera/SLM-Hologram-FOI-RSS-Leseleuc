@@ -1,4 +1,8 @@
 import copy
+import json
+import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -9,9 +13,12 @@ from foitweezers.benchmark import (
     confirmation_cases,
     confirm_candidates,
     paired_bootstrap_bounds,
+    resolve_protocol,
+    run_resolved_case,
     screening_candidates,
     screening_cases,
     select_screening_candidates,
+    tiny_screening_cases,
 )
 
 
@@ -209,3 +216,211 @@ def test_statistics_reject_malformed_paired_rows(damage):
             expected_scenarios=CONFIRMATION_SCENARIOS,
             expected_seeds=range(100, 120),
         )
+
+
+@pytest.fixture(scope="module")
+def tiny_screening_dir(tmp_path_factory):
+    output = tmp_path_factory.mktemp("tiny-screening")
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/benchmark_efficiency_objectives.py",
+            "screen",
+            "--preset",
+            "tiny",
+            "--allow-dirty",
+            "--output-dir",
+            str(output),
+        ],
+        check=True,
+    )
+    return output
+
+
+def test_screen_tiny_writes_selection_before_confirmation(
+    tiny_screening_dir,
+):
+    output = tiny_screening_dir
+    assert (output / "manifest.json").exists()
+    assert (output / "screening" / "results.csv").exists()
+    selection = json.loads(
+        (output / "screening" / "selection.json").read_text()
+    )
+    assert len(selection["selected"]) <= 3
+    assert selection["generated_before_confirmation"] is True
+    assert selection["selected_candidate_specs"] == [
+        specification
+        for specification in selection["selected_candidate_specs"]
+        if specification["identity"] in selection["selected"]
+    ]
+    manifest = json.loads(
+        (output / "manifest.json").read_text()
+    )
+    assert manifest["bootstrap_seed"] == 20260722
+    assert manifest["jobs"] == 1
+    assert manifest["execution_mode"] == "canonical_sequential"
+    assert manifest["canonical_eligible"] is False
+    assert "tracked_diff_sha256" in manifest
+    assert "untracked_files" in manifest
+    assert "git_commit" in manifest
+    assert "dirty_worktree" in manifest
+    assert manifest["calibrations"]
+    calibration = next(iter(manifest["calibrations"].values()))
+    assert calibration["fit_parameters"]
+    assert calibration["fit_bounds"]
+
+
+def _resolved_tiny_foi():
+    case = next(
+        case
+        for case in tiny_screening_cases()
+        if case.candidate.identity == "FOI"
+    )
+    protocol = resolve_protocol((case,))
+    return protocol, protocol.cases[0]
+
+
+def test_run_record_accounts_for_fft_and_memory():
+    _, resolved = _resolved_tiny_foi()
+    row = run_resolved_case(resolved)
+    assert (
+        row["objective_gradient_evaluations"]
+        >= row["optimizer_iterations"]
+    )
+    assert (
+        row["forward_ffts"]
+        == row["objective_gradient_evaluations"]
+    )
+    assert (
+        row["inverse_ffts"]
+        == row["objective_gradient_evaluations"]
+    )
+    assert row["wall_seconds"] >= 0
+    assert row["peak_cpu_bytes"] > 0
+
+
+def test_sensitivity_regions_change_one_factor_at_a_time():
+    _, resolved = _resolved_tiny_foi()
+    assert (
+        resolved.spot_75_regions.guard_radius_px
+        == resolved.primary_regions.guard_radius_px
+    )
+    assert (
+        resolved.spot_125_regions.guard_radius_px
+        == resolved.primary_regions.guard_radius_px
+    )
+    assert (
+        resolved.guard_75_regions.spot_aperture
+        == resolved.primary_regions.spot_aperture
+    )
+    assert (
+        resolved.guard_125_regions.spot_aperture
+        == resolved.primary_regions.spot_aperture
+    )
+    assert {
+        resolved.primary_regions.pattern_roi,
+        resolved.spot_75_regions.pattern_roi,
+        resolved.spot_125_regions.pattern_roi,
+        resolved.guard_75_regions.pattern_roi,
+        resolved.guard_125_regions.pattern_roi,
+    } == {resolved.primary_regions.pattern_roi}
+
+
+def test_parent_resolves_one_calibration_per_optical_configuration():
+    protocol = resolve_protocol(tiny_screening_cases())
+    assert len(protocol.calibrations) == 1
+    assert len(
+        {case.geometry_id for case in protocol.cases}
+    ) == 1
+    by_seed = {}
+    for case in protocol.cases:
+        by_seed.setdefault(case.case.seed, set()).add(
+            case.phase0_checksum
+        )
+    assert all(len(checksums) == 1 for checksums in by_seed.values())
+
+
+def test_confirmation_rejects_parallel_jobs(tmp_path):
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/benchmark_efficiency_objectives.py",
+            "confirm",
+            "--preset",
+            "tiny",
+            "--jobs",
+            "2",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert (
+        "canonical confirmation requires --jobs 1"
+        in completed.stderr
+    )
+
+
+def _copy_screening(source, destination):
+    shutil.copytree(source, destination, dirs_exist_ok=True)
+
+
+def test_dirty_confirmation_never_recommends(
+    tiny_screening_dir,
+    tmp_path,
+):
+    _copy_screening(tiny_screening_dir, tmp_path)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/benchmark_efficiency_objectives.py",
+            "confirm",
+            "--preset",
+            "tiny",
+            "--allow-dirty",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    manifest = json.loads(
+        (tmp_path / "manifest.json").read_text()
+    )
+    assert manifest["canonical_eligible"] is False
+    summary = (tmp_path / "summary.md").read_text()
+    assert (
+        "Exploratory dirty-worktree run; no recommendation."
+        in summary
+    )
+    assert "Recommended candidate:" not in summary
+
+
+def test_confirmation_rejects_mismatched_selection_lineage(
+    tiny_screening_dir,
+    tmp_path,
+):
+    _copy_screening(tiny_screening_dir, tmp_path)
+    path = tmp_path / "screening" / "selection.json"
+    selection = json.loads(path.read_text())
+    selection["source_fingerprint"] = "tampered"
+    path.write_text(json.dumps(selection))
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/benchmark_efficiency_objectives.py",
+            "confirm",
+            "--preset",
+            "tiny",
+            "--allow-dirty",
+            "--output-dir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert "selection lineage mismatch" in completed.stderr

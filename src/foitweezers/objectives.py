@@ -48,6 +48,11 @@ class SpotAperture:
     fit_nrmse: float | None = None
     fit_r2: float | None = None
     fit_width_bound_fraction: float | None = None
+    fit_parameters: tuple[float, ...] | None = None
+    fit_bounds: tuple[
+        tuple[float, ...],
+        tuple[float, ...],
+    ] | None = None
 
     def __post_init__(self):
         values = (self.w0_px, self.w0_over_rA, self.half_width_px)
@@ -77,6 +82,8 @@ class SpotAperture:
             fit_nrmse=self.fit_nrmse,
             fit_r2=self.fit_r2,
             fit_width_bound_fraction=self.fit_width_bound_fraction,
+            fit_parameters=self.fit_parameters,
+            fit_bounds=self.fit_bounds,
         )
 
 
@@ -335,6 +342,11 @@ def calibrate_spot_aperture(
         fit_nrmse=fit_nrmse,
         fit_r2=fit_r2,
         fit_width_bound_fraction=width_fraction,
+        fit_parameters=tuple(float(value) for value in fitted),
+        fit_bounds=(
+            tuple(float(value) for value in bounds[0]),
+            tuple(float(value) for value in bounds[1]),
+        ),
     )
 
 
