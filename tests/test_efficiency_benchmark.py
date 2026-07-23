@@ -268,6 +268,14 @@ def test_screen_tiny_writes_selection_before_confirmation(
     calibration = next(iter(manifest["calibrations"].values()))
     assert calibration["fit_parameters"]
     assert calibration["fit_bounds"]
+    for name in (
+        "results.csv",
+        "selection.json",
+        "pareto_by_scenario.png",
+        "convergence_by_scenario.png",
+        "runtime_memory.png",
+    ):
+        assert (output / "screening" / name).exists()
 
 
 def _resolved_tiny_foi():
@@ -392,6 +400,17 @@ def test_dirty_confirmation_never_recommends(
     )
     assert manifest["canonical_eligible"] is False
     summary = (tmp_path / "summary.md").read_text()
+    for name in (
+        "results.csv",
+        "noninferiority.md",
+        "efficiency_gain_by_scenario.png",
+        "shape_deltas_by_scenario.png",
+        "pareto_by_scenario.png",
+        "runtime_memory.png",
+    ):
+        assert (tmp_path / "confirmation" / name).exists()
+    assert "Incident-power normalization" in summary
+    assert "Full-scale limitations" in summary
     assert (
         "Exploratory dirty-worktree run; no recommendation."
         in summary

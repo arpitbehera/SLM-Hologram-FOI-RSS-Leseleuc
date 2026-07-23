@@ -364,6 +364,378 @@ def _write_csv(path: Path, rows):
     os.replace(temporary, path)
 
 
+def _plot_modules():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def _scenario_rows(rows):
+    scenarios = tuple(
+        dict.fromkeys(row["scenario"] for row in rows)
+    )
+    return scenarios, {
+        scenario: [
+            row for row in rows if row["scenario"] == scenario
+        ]
+        for scenario in scenarios
+    }
+
+
+def _objective_groups(rows):
+    objectives = tuple(
+        dict.fromkeys(row["objective"] for row in rows)
+    )
+    return {
+        objective: [
+            row for row in rows if row["objective"] == objective
+        ]
+        for objective in objectives
+    }
+
+
+def _plot_pareto(path, rows):
+    plt = _plot_modules()
+    scenarios, grouped = _scenario_rows(rows)
+    figure, axes = plt.subplots(
+        len(scenarios),
+        1,
+        figsize=(8, max(3, 3 * len(scenarios))),
+        squeeze=False,
+    )
+    for axis, scenario in zip(axes[:, 0], scenarios):
+        for objective, objective_rows in _objective_groups(
+            grouped[scenario]
+        ).items():
+            axis.scatter(
+                [
+                    row["cosine_similarity"]
+                    for row in objective_rows
+                ],
+                [
+                    row["trap_efficiency"]
+                    for row in objective_rows
+                ],
+                label=objective,
+                s=20,
+            )
+        axis.set_title(scenario)
+        axis.set_xlabel("Cosine similarity")
+        axis.set_ylabel("Trap efficiency")
+        axis.grid(alpha=0.25)
+        axis.legend(fontsize=6, ncol=3)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def _plot_convergence(path, rows):
+    plt = _plot_modules()
+    scenarios, grouped = _scenario_rows(rows)
+    figure, axes = plt.subplots(
+        len(scenarios),
+        1,
+        figsize=(8, max(3, 3 * len(scenarios))),
+        squeeze=False,
+    )
+    for axis, scenario in zip(axes[:, 0], scenarios):
+        for objective, objective_rows in _objective_groups(
+            grouped[scenario]
+        ).items():
+            for index, row in enumerate(objective_rows):
+                axis.plot(
+                    range(1, len(row["history"]) + 1),
+                    row["history"],
+                    label=objective if index == 0 else None,
+                    alpha=0.7,
+                )
+        axis.set_title(scenario)
+        axis.set_xlabel("Accepted optimizer iteration")
+        axis.set_ylabel("Objective")
+        axis.grid(alpha=0.25)
+        axis.legend(fontsize=6, ncol=3)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def _plot_runtime_memory(path, rows):
+    plt = _plot_modules()
+    scenarios, grouped = _scenario_rows(rows)
+    figure, axes = plt.subplots(
+        len(scenarios),
+        2,
+        figsize=(12, max(3, 3 * len(scenarios))),
+        squeeze=False,
+    )
+    for row_index, scenario in enumerate(scenarios):
+        groups = _objective_groups(grouped[scenario])
+        objectives = list(groups)
+        wall = [
+            sum(
+                item["wall_seconds"] for item in groups[objective]
+            )
+            / len(groups[objective])
+            for objective in objectives
+        ]
+        memory = [
+            max(
+                item["peak_cpu_bytes"]
+                for item in groups[objective]
+            )
+            / (1024**2)
+            for objective in objectives
+        ]
+        runtime_axis = axes[row_index, 0]
+        memory_axis = axes[row_index, 1]
+        runtime_axis.bar(objectives, wall)
+        memory_axis.bar(objectives, memory)
+        runtime_axis.set_title(f"{scenario}: wall time")
+        memory_axis.set_title(f"{scenario}: peak CPU memory")
+        runtime_axis.set_ylabel("Seconds")
+        memory_axis.set_ylabel("MiB")
+        for axis in (runtime_axis, memory_axis):
+            axis.tick_params(axis="x", rotation=75, labelsize=6)
+            axis.grid(axis="y", alpha=0.25)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def _write_screening_reports(directory, rows):
+    _plot_pareto(
+        directory / "pareto_by_scenario.png",
+        rows,
+    )
+    _plot_convergence(
+        directory / "convergence_by_scenario.png",
+        rows,
+    )
+    _plot_runtime_memory(
+        directory / "runtime_memory.png",
+        rows,
+    )
+
+
+def _decision_candidates(decisions):
+    return [
+        identity
+        for identity in decisions
+        if identity != "recommendation"
+    ]
+
+
+def _plot_efficiency_gain(path, decisions):
+    plt = _plot_modules()
+    candidates = _decision_candidates(decisions)
+    scenarios = tuple(
+        dict.fromkeys(
+            scenario
+            for candidate in candidates
+            for scenario in decisions[candidate]["scenarios"]
+        )
+    )
+    figure, axis = plt.subplots(figsize=(10, 5))
+    if not candidates:
+        axis.text(
+            0.5,
+            0.5,
+            "No selected candidates",
+            ha="center",
+            va="center",
+        )
+    else:
+        width = 0.8 / len(candidates)
+        x = list(range(len(scenarios)))
+        for candidate_index, candidate in enumerate(candidates):
+            estimates = []
+            lower_errors = []
+            upper_errors = []
+            for scenario in scenarios:
+                bounds = decisions[candidate]["scenarios"][
+                    scenario
+                ]["bounds"]["trap_efficiency_gain"]
+                estimates.append(bounds["estimate"])
+                lower_errors.append(
+                    bounds["estimate"] - bounds["lower"]
+                )
+                upper_errors.append(
+                    bounds["upper"] - bounds["estimate"]
+                )
+            positions = [
+                value
+                - 0.4
+                + width / 2
+                + candidate_index * width
+                for value in x
+            ]
+            axis.errorbar(
+                positions,
+                estimates,
+                yerr=[lower_errors, upper_errors],
+                fmt="o",
+                capsize=3,
+                label=candidate,
+            )
+        axis.axhline(0.0, color="black", linewidth=1)
+        axis.set_xticks(x, scenarios, rotation=30, ha="right")
+        axis.legend(fontsize=8)
+    axis.set_ylabel("Paired Trap-efficiency gain")
+    axis.grid(alpha=0.25)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def _plot_shape_deltas(path, decisions):
+    plt = _plot_modules()
+    candidates = _decision_candidates(decisions)
+    metrics = (
+        ("cosine_decrease", "Cosine decrease", 0.01),
+        (
+            "uniformity_increase",
+            "Disjoint-uniformity increase",
+            0.01,
+        ),
+        ("vp_increase", "VP increase", 0.02),
+    )
+    figure, axes = plt.subplots(
+        3,
+        1,
+        figsize=(10, 9),
+        squeeze=False,
+    )
+    labels = []
+    if candidates:
+        labels = [
+            f"{candidate}\n{scenario}"
+            for candidate in candidates
+            for scenario in decisions[candidate]["scenarios"]
+        ]
+    for axis, (metric, title, margin) in zip(
+        axes[:, 0],
+        metrics,
+    ):
+        if not candidates:
+            axis.text(
+                0.5,
+                0.5,
+                "No selected candidates",
+                ha="center",
+                va="center",
+            )
+        else:
+            upper = [
+                decisions[candidate]["scenarios"][scenario][
+                    "bounds"
+                ][metric]["upper"]
+                for candidate in candidates
+                for scenario in decisions[candidate]["scenarios"]
+            ]
+            axis.bar(range(len(labels)), upper)
+            axis.set_xticks(
+                range(len(labels)),
+                labels,
+                rotation=45,
+                ha="right",
+                fontsize=7,
+            )
+            axis.axhline(
+                margin,
+                color="red",
+                linestyle="--",
+            )
+        axis.set_title(title)
+        axis.set_ylabel("One-sided 95% upper bound")
+        axis.grid(axis="y", alpha=0.25)
+    figure.tight_layout()
+    figure.savefig(path, dpi=150)
+    plt.close(figure)
+
+
+def _noninferiority_markdown(decisions):
+    lines = [
+        "# Confirmation Noninferiority",
+        "",
+        (
+            "Gates: cosine upper <= 0.01; disjoint-uniformity "
+            "upper <= 0.01; VP upper <= 0.02; Trap-efficiency "
+            "lower > 0."
+        ),
+        "",
+    ]
+    candidates = _decision_candidates(decisions)
+    if not candidates:
+        lines.extend(["No selected candidates.", ""])
+    for candidate in candidates:
+        lines.extend(
+            [
+                f"## {candidate}",
+                "",
+                (
+                    "Overall: "
+                    + (
+                        "PASS"
+                        if decisions[candidate]["passes"]
+                        else "FAIL"
+                    )
+                ),
+                "",
+            ]
+        )
+        for scenario, result in decisions[candidate][
+            "scenarios"
+        ].items():
+            failed = [
+                gate
+                for gate, passed in result["gates"].items()
+                if not passed
+            ]
+            reason = (
+                "all gates passed"
+                if not failed
+                else "failed: " + ", ".join(failed)
+            )
+            lines.append(
+                f"- `{scenario}`: "
+                f"{'PASS' if result['passes'] else 'FAIL'}; "
+                f"{reason}; bounds="
+                f"`{json.dumps(result['bounds'], sort_keys=True)}`"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _write_confirmation_reports(
+    directory,
+    rows,
+    decisions,
+):
+    _atomic_write_text(
+        directory / "noninferiority.md",
+        _noninferiority_markdown(decisions),
+    )
+    _plot_efficiency_gain(
+        directory / "efficiency_gain_by_scenario.png",
+        decisions,
+    )
+    _plot_shape_deltas(
+        directory / "shape_deltas_by_scenario.png",
+        decisions,
+    )
+    _plot_pareto(
+        directory / "pareto_by_scenario.png",
+        rows,
+    )
+    _plot_runtime_memory(
+        directory / "runtime_memory.png",
+        rows,
+    )
+
+
 def _screen_cases(preset):
     return (
         tiny_screening_cases()
@@ -460,6 +832,7 @@ def _screen(args):
         screening_dir / "selection.json",
         selection,
     )
+    _write_screening_reports(screening_dir, rows)
     return 0
 
 
@@ -522,6 +895,8 @@ def _confirmation_summary(
     dirty,
     lineage_mismatch,
     recommendation,
+    rows,
+    decisions,
 ):
     if dirty:
         result = (
@@ -535,12 +910,93 @@ def _confirmation_summary(
         result = f"Recommended candidate: {recommendation}"
     else:
         result = "No candidate met every confirmation gate."
-    return (
-        "# Efficiency Objective Benchmark\n\n"
-        "Incident-power normalization is explicit for every objective "
-        "and normalized metric.\n\n"
-        f"{result}\n"
+    spacings = sorted(
+        {
+            (
+                row["nominal_spacing"],
+                row["resolved_spacing"],
+            )
+            for row in rows
+        }
     )
+    spacing_text = ", ".join(
+        f"{nominal:g}/{resolved:g}"
+        for nominal, resolved in spacings
+    )
+    iterations = [
+        row["optimizer_iterations"] for row in rows
+    ]
+    evaluations = [
+        row["objective_gradient_evaluations"]
+        for row in rows
+    ]
+    return f"""# Efficiency Objective Benchmark
+
+## Objective equations
+
+FOI minimizes negative cosine similarity. EFOI adds
+`-lambda_eta * Trap efficiency`. MULTI additionally adds regularized
+disjoint-Spot imbalance and Guard power. RSS compares unit-sum target intensity
+with `I / P_inc`.
+
+## Incident-power normalization
+
+Incident power is frozen as `P_inc = sum(abs(amp)**2)` during objective
+preparation. RSS, Trap efficiency, Pattern efficiency, Guard power, and
+out-of-Spot power never normalize from a cropped reproduced image.
+
+## Calibrated regions
+
+Spot regions use square apertures fitted once from the ideal single-spot PSF.
+Pattern ROI bounds and one-Airy Guard radius remain independent, immutable
+measurement conventions shared by every paired objective.
+
+## Nominal and resolved spacings
+
+Reported values are `nominal/resolved`: {spacing_text}.
+
+## Region sensitivity
+
+Every optimized result is remeasured at 75% and 125% Spot aperture width.
+Guard sensitivity uses 0.75 and 1.25 Airy radii while keeping Spot aperture and
+Pattern ROI fixed.
+
+## Scaling
+
+Each analytic evaluation uses one forward and one inverse FFT:
+`O(M^2 log M)` time and `O(M^2)` memory. Sparse region terms add no FFT.
+
+## Convergence and seed sensitivity
+
+Observed optimizer iterations span {min(iterations)} to {max(iterations)};
+objective/gradient evaluations span {min(evaluations)} to {max(evaluations)}.
+Paired seeds are never dropped. Confirmation bounds use deterministic paired
+bootstrap resampling.
+
+## Resource accounting
+
+Artifacts report optimizer iterations, objective/gradient evaluations, forward
+FFTs, inverse FFTs, wall time, peak CPU memory, and available GPU peak memory.
+Post-optimization measurement propagation is reported separately from optimizer
+FFT equality.
+
+## Secondary Pareto interpretation
+
+Trap efficiency versus cosine similarity is diagnostic only. It never overrides
+per-scenario noninferiority and positive paired Trap-efficiency gates.
+
+## Selection result
+
+{result}
+
+## Full-scale limitations
+
+Small-mask scalar-Fraunhofer confirmation does not establish performance at a
+1200x1200 SLM. Full-scale claims require GPU runs, more seeds, phase
+quantization, realistic aberrations, vector-Debye effects, and experimentally
+grounded Spot fitting. Candidate weights may require recalibration across array
+density and optical configuration.
+"""
 
 
 def _confirm(args):
@@ -636,6 +1092,11 @@ def _confirm(args):
     if not canonical_eligible:
         recommendation = None
         decisions["recommendation"] = None
+    _write_confirmation_reports(
+        confirmation_dir,
+        rows,
+        decisions,
+    )
     _write_json(
         confirmation_dir / "decisions.json",
         decisions,
@@ -647,6 +1108,8 @@ def _confirm(args):
             dirty=source["dirty_worktree"],
             lineage_mismatch=bool(mismatches),
             recommendation=recommendation,
+            rows=rows,
+            decisions=decisions,
         ),
     )
     manifest["status"] = "complete"
