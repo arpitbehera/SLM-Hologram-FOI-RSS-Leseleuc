@@ -466,3 +466,19 @@ def test_legacy_zero_iterations_still_returns_phase0():
     )
     assert np.array_equal(phase, np.mod(phase0, 2 * np.pi))
     assert info["nit"] == 0
+
+
+def test_objective_api_exported_from_package():
+    import foitweezers
+
+    for name in (
+        "ObjectiveSpec",
+        "ObjectiveStage",
+        "TargetRegions",
+        "SpotAperture",
+        "PatternROI",
+        "calibrate_spot_aperture",
+        "build_pattern_roi",
+        "build_target_regions",
+    ):
+        assert hasattr(foitweezers, name)
