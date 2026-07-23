@@ -145,6 +145,8 @@ COST_GRAD = {"FOI": foi_cost_grad, "RSS": rss_cost_grad}
 try:  # torch is optional
     import torch
 
+    from .objectives import TorchObjective
+
     class FOILoss(torch.nn.Module):
         """FOI loss for slmsuite ``optimize(method="CG", loss=FOILoss())``.
 
@@ -170,7 +172,22 @@ try:  # torch is optional
             T = T / torch.sum(T)
             return torch.sum((I - T) ** 2)
 
+    class _SlmsuiteObjective(torch.nn.Module):
+        """Restore supplied incident power before shared objective evaluation."""
+
+        def __init__(self, prepared):
+            super().__init__()
+            self.objective = TorchObjective(prepared)
+            self.incident_power = prepared.incident_power
+
+        def forward(self, farfield, _target_amp):
+            physical_intensity = (
+                torch.abs(farfield) ** 2 * self.incident_power
+            )
+            return self.objective(physical_intensity)
+
     TORCH_LOSSES = {"FOI": FOILoss, "RSS": RSSLoss}
 except Exception:  # pragma: no cover - torch absent
     torch = None
     TORCH_LOSSES = {}
+    _SlmsuiteObjective = None

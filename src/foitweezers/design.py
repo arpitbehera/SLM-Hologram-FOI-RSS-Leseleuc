@@ -157,17 +157,6 @@ def design_cgh(
                 stage.iterations,
             )
         elif backend == "torch":
-            if any(
-                (
-                    spec.efficiency_weight,
-                    spec.imbalance_weight,
-                    spec.guard_weight,
-                )
-            ):
-                raise ValueError(
-                    "structured optional terms require SciPy until "
-                    "Torch objective integration"
-                )
             prepared = prepare_objective(
                 spec,
                 target_centered,
@@ -178,25 +167,13 @@ def design_cgh(
             phase, stage_info = _design_torch(
                 phase,
                 amp,
-                prepared.target,
+                prepared,
                 oversample,
-                spec.base,
                 stage.iterations,
                 **backend_kwargs,
             )
         elif backend == "slmsuite":
-            if any(
-                (
-                    spec.efficiency_weight,
-                    spec.imbalance_weight,
-                    spec.guard_weight,
-                )
-            ):
-                raise ValueError(
-                    "structured optional terms require SciPy until "
-                    "slmsuite objective integration"
-                )
-            prepare_objective(
+            prepared = prepare_objective(
                 spec,
                 target_centered,
                 amp,
@@ -204,10 +181,9 @@ def design_cgh(
                 "centered",
             )
             phase, stage_info = _design_slmsuite(
-                target_centered,
+                prepared,
                 amp,
                 oversample,
-                spec.base,
                 seed,
                 stage.iterations,
                 phase0=phase,
@@ -414,22 +390,38 @@ def design_cgh_dual(
     return phase, info
 
 
-def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimizer="Adam",
-                  adam_eps=ADAM_EPS, **_):
-    import torch
+def _design_torch(
+    phase0,
+    amp,
+    prepared,
+    oversample,
+    iters,
+    lr=0.1,
+    optimizer="Adam",
+    adam_eps=ADAM_EPS,
+    **_,
+):
+    try:
+        import torch
+    except ImportError as error:  # pragma: no cover - optional dependency
+        raise ImportError(
+            "torch backend requires the optional PyTorch dependency"
+        ) from error
 
     from .forward import _embed, _crop  # noqa: F401  (kept for parity / debugging)
+    from .objectives import TorchObjective
+
+    if TorchObjective is None:  # pragma: no cover - import guard
+        raise ImportError(
+            "torch backend requires the optional PyTorch dependency"
+        )
 
     n = amp.shape[0]
     m = n * oversample
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     amp_t = torch.as_tensor(np.asarray(amp), dtype=torch.float64, device=dev)
-    T_t = torch.as_tensor(
-        np.array(T_nat, copy=True),
-        dtype=torch.float64,
-        device=dev,
-    )
     phase_t = torch.as_tensor(np.asarray(phase0), dtype=torch.float64, device=dev).clone().requires_grad_(True)
+    objective = TorchObjective(prepared).to(dev)
 
     off = (m - n) // 2
 
@@ -439,12 +431,7 @@ def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimiz
         P[off:off + n, off:off + n] = psi
         Psi = torch.fft.fft2(P, norm="ortho")
         I = torch.abs(Psi) ** 2
-        if method == "FOI":
-            Itil = I / torch.linalg.vector_norm(I)
-            Ttil = T_t / torch.linalg.vector_norm(T_t)
-            return -torch.sum(Itil * Ttil)
-        else:  # RSS
-            return torch.sum((I - T_t) ** 2)
+        return objective(I)
 
     opt_class = getattr(torch.optim, optimizer)
     if optimizer == "LBFGS":
@@ -479,21 +466,45 @@ def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimiz
     return phase, {"final_cost": final}
 
 
-def _design_slmsuite(target_centered, amp, oversample, method, seed, iters,
-                     phase0=None, optimizer="Adam", lr=0.1, adam_eps=ADAM_EPS, **_):
+def _design_slmsuite(
+    prepared,
+    amp,
+    oversample,
+    seed,
+    iters,
+    phase0=None,
+    optimizer="Adam",
+    lr=0.1,
+    adam_eps=ADAM_EPS,
+    **_,
+):
     """Best-effort adapter onto slmsuite's experimental CG path (GPU-oriented).
 
     slmsuite's ``optimize_cg`` calls ``optimizer.step()`` without a closure, so
     closure-only optimizers (LBFGS) are unsupported here; Adam is the default and
     matches slmsuite's own CG configuration.
     """
-    from slmsuite.holography.algorithms import Hologram
-    from .losses import TORCH_LOSSES
+    try:
+        import torch
+        from slmsuite.holography.algorithms import Hologram
+    except ImportError as error:  # pragma: no cover - optional dependency
+        raise ImportError(
+            "slmsuite backend requires slmsuite and PyTorch"
+        ) from error
+
+    from .losses import _SlmsuiteObjective
+
+    if _SlmsuiteObjective is None:  # pragma: no cover - import guard
+        raise ImportError(
+            "slmsuite backend requires slmsuite and PyTorch"
+        )
 
     n = amp.shape[0]
     m = n * oversample
     # slmsuite target is an amplitude on the (centered) farfield grid of shape m x m.
-    target_amp = np.sqrt(np.asarray(target_centered, dtype=np.float64))
+    target_amp = np.sqrt(
+        np.asarray(prepared.target, dtype=np.float64)
+    )
     target_amp = np.pad(  # ensure m x m
         target_amp,
         [(0, m - target_amp.shape[0]), (0, m - target_amp.shape[1])],
@@ -509,10 +520,12 @@ def _design_slmsuite(target_centered, amp, oversample, method, seed, iters,
     opt_kwargs = {"lr": lr}
     if optimizer.startswith("Adam") or optimizer in ("NAdam", "RAdam", "Adamax"):
         opt_kwargs["eps"] = adam_eps
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    objective = _SlmsuiteObjective(prepared).to(device)
     holo.optimize(
         method="CG",
         maxiter=int(iters),
-        loss=TORCH_LOSSES[method](),
+        loss=objective,
         optimizer=optimizer,
         optimizer_kwargs=opt_kwargs,
         verbose=False,

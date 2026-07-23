@@ -809,3 +809,115 @@ def _prepare_point_ablation(
         efficiency_floor=prepared.efficiency_floor,
         point_only=True,
     )
+
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - optional dependency
+    torch = None
+
+
+if torch is not None:
+
+    class TorchObjective(torch.nn.Module):
+        """Device-local Torch adapter for a :class:`PreparedObjective`."""
+
+        def __init__(self, prepared: PreparedObjective):
+            super().__init__()
+            self.prepared = prepared
+            self.register_buffer(
+                "target",
+                torch.as_tensor(
+                    np.array(prepared.target, copy=True),
+                    dtype=torch.float64,
+                ),
+            )
+            self.register_buffer(
+                "spot_indices",
+                torch.as_tensor(
+                    np.array(prepared.spot_indices, copy=True),
+                    dtype=torch.long,
+                ),
+            )
+            self.register_buffer(
+                "spot_labels",
+                torch.as_tensor(
+                    np.array(prepared.spot_labels, copy=True),
+                    dtype=torch.long,
+                ),
+            )
+            self.register_buffer(
+                "guard_indices",
+                torch.as_tensor(
+                    np.array(prepared.guard_indices, copy=True),
+                    dtype=torch.long,
+                ),
+            )
+
+        def forward(self, intensity):
+            if self.target.device != intensity.device:
+                raise RuntimeError(
+                    "TorchObjective must be moved to the intensity "
+                    "device once"
+                )
+            target = self.target
+            if self.prepared.point_only:
+                return (
+                    -torch.sum(target * intensity)
+                    / self.prepared.incident_power
+                )
+            if self.prepared.base == "FOI":
+                value = -torch.sum(
+                    intensity
+                    / torch.linalg.vector_norm(intensity)
+                    * target
+                )
+            else:
+                difference = (
+                    intensity / self.prepared.incident_power
+                    - target
+                )
+                value = torch.sum(difference * difference)
+            flat = intensity.reshape(-1)
+            spot_indices = self.spot_indices
+            if self.prepared.efficiency_weight:
+                value = value - self.prepared.efficiency_weight * (
+                    torch.sum(flat[spot_indices])
+                    / self.prepared.incident_power
+                )
+            if self.prepared.imbalance_weight:
+                labels = self.spot_labels
+                powers = torch.zeros(
+                    int(labels.max()) + 1,
+                    dtype=intensity.dtype,
+                    device=intensity.device,
+                ).scatter_add(
+                    0,
+                    labels,
+                    flat[spot_indices],
+                )
+                powers = powers / self.prepared.incident_power
+                efficiency = torch.sum(powers)
+                residual = powers - efficiency / powers.numel()
+                imbalance = (
+                    powers.numel()
+                    * torch.sum(residual * residual)
+                    / (
+                        efficiency
+                        + self.prepared.efficiency_floor
+                    )
+                    ** 2
+                )
+                value = (
+                    value
+                    + self.prepared.imbalance_weight * imbalance
+                )
+            if self.prepared.guard_weight:
+                value = value + self.prepared.guard_weight * (
+                    torch.sum(flat[self.guard_indices])
+                    / self.prepared.incident_power
+                )
+            return value
+
+else:
+    TorchObjective = None
