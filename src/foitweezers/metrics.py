@@ -134,3 +134,112 @@ def evaluate(I, positions, spacing_int, n_spots=5, half_window=None, lattice="sq
         "half_window": half_window,
         "spot_powers": p,
     }
+
+
+def _validated_metric_inputs(I, regions, incident_power):
+    values = np.asarray(I, dtype=np.float64)
+    if values.shape != regions.shape:
+        raise ValueError(
+            "intensity and TargetRegions shapes differ"
+        )
+    if not np.all(np.isfinite(values)) or np.any(values < 0):
+        raise ValueError(
+            "intensity must contain finite nonnegative values"
+        )
+    if not np.isfinite(incident_power) or incident_power <= 0:
+        raise ValueError(
+            "incident power must be positive and finite"
+        )
+    return values.ravel(), float(incident_power)
+
+
+def evaluate_objective_metrics(I, regions, incident_power):
+    """Evaluate centered sparse-region metrics using explicit incident power."""
+    flat, incident_power = _validated_metric_inputs(
+        I,
+        regions,
+        incident_power,
+    )
+    spot_values = flat[regions.spot_indices_centered]
+    trap_power = float(np.sum(spot_values))
+    powers = np.bincount(
+        regions.spot_labels,
+        weights=spot_values,
+        minlength=regions.n_spots,
+    )
+    mean_power = float(np.mean(powers))
+    return {
+        "pattern_efficiency": float(
+            np.sum(flat[regions.pattern_indices_centered])
+            / incident_power
+        ),
+        "trap_efficiency": trap_power / incident_power,
+        "trap_region_power": trap_power,
+        "disjoint_spot_powers": powers,
+        "disjoint_uniformity": (
+            float(np.std(powers) / mean_power)
+            if mean_power
+            else np.nan
+        ),
+        "guard_power": float(
+            np.sum(flat[regions.guard_indices_centered])
+            / incident_power
+        ),
+        "out_of_spot_power": 1.0 - trap_power / incident_power,
+    }
+
+
+def pattern_efficiency(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["pattern_efficiency"]
+
+
+def trap_efficiency(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["trap_efficiency"]
+
+
+def trap_region_power(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["trap_region_power"]
+
+
+def disjoint_spot_powers(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["disjoint_spot_powers"]
+
+
+def disjoint_uniformity(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["disjoint_uniformity"]
+
+
+def guard_power(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["guard_power"]
+
+
+def out_of_spot_power(I, regions, incident_power):
+    return evaluate_objective_metrics(
+        I,
+        regions,
+        incident_power,
+    )["out_of_spot_power"]

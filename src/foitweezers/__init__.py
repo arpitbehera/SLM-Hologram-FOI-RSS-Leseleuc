@@ -17,6 +17,16 @@ from .targets import (  # noqa: F401
 )
 from .design import design_cgh  # noqa: F401
 from .metrics import spot_powers, uniformity, efficiency, vp_ratio  # noqa: F401
+from .objectives import (  # noqa: F401
+    ObjectiveSpec,
+    ObjectiveStage,
+    PatternROI,
+    SpotAperture,
+    TargetRegions,
+    build_pattern_roi,
+    build_target_regions,
+    calibrate_spot_aperture,
+)
 
 __all__ = [
     "OpticsConfig",
@@ -33,4 +43,12 @@ __all__ = [
     "uniformity",
     "efficiency",
     "vp_ratio",
+    "ObjectiveSpec",
+    "ObjectiveStage",
+    "TargetRegions",
+    "SpotAperture",
+    "PatternROI",
+    "calibrate_spot_aperture",
+    "build_pattern_roi",
+    "build_target_regions",
 ]
