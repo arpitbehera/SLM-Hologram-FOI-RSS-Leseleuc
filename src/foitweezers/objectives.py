@@ -426,7 +426,6 @@ def build_target_regions(
 
     owners: dict[int, tuple[float, int]] = {}
     half_width = spot_aperture.half_width_px
-    half_width2 = half_width * half_width
     for label, (row0, col0) in enumerate(positions):
         for row in range(
             max(0, int(np.ceil(row0 - half_width))),
@@ -447,8 +446,6 @@ def build_target_regions(
                 distance2 = float(
                     (row - row0) ** 2 + (col - col0) ** 2
                 )
-                if distance2 > half_width2:
-                    continue
                 flat = int(np.ravel_multi_index((row, col), shape))
                 candidate = (distance2, label)
                 if flat not in owners or candidate < owners[flat]:

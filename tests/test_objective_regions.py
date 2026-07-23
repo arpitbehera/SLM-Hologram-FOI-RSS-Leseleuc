@@ -59,7 +59,7 @@ def test_pattern_roi_and_sensitivity_scaling():
     positions = [(10, 10), (10, 14)]
     roi = build_pattern_roi((25, 25), positions, margin_px=3.0)
     assert roi.bounds == (7.0, 13.0, 7.0, 17.0)
-    aperture = SpotAperture(4.0, 1.0, 2.0, "fixture")
+    aperture = SpotAperture(4.8, 1.2, 2.4, "fixture")
     primary = build_target_regions(
         (25, 25), positions, aperture, 4.0, roi
     )
@@ -77,6 +77,18 @@ def test_pattern_roi_and_sensitivity_scaling():
         primary.spot_indices_centered.size
         < wide.spot_indices_centered.size
     )
+
+
+def test_spot_aperture_rasterizes_continuous_square():
+    regions = build_target_regions(
+        (9, 9),
+        [(4, 4)],
+        SpotAperture(4.0, 2.0, 2.0, "fixture"),
+        guard_radius_px=3.0,
+        pattern_roi=PatternROI((1.0, 7.0, 1.0, 7.0)),
+    )
+    corner = np.ravel_multi_index((2, 2), regions.shape)
+    assert corner in regions.spot_indices_centered
 
 
 def test_single_spot_calibration_is_finite_and_deterministic():
