@@ -5,10 +5,10 @@ Two cost functions from the paper / Hamamatsu note:
 * **FOI** (Fidelity Of Intensity, Eq. 3 / Hamamatsu p4):
   ``f_FOI = - sum_i Itilde_i Ttilde_i`` with Euclidean (L2) normalisation
   ``Itilde = I / ||I||_2``, ``Ttilde = T / ||T||_2``.
-* **RSS** (Residual Sum of Squares, Eq. 2): ``f_RSS = sum_i (I_i - T_i)^2`` with
-  total-sum normalisation. Because the unitary (ortho) FFT conserves energy and
-  ``amp`` is L2-normalised, ``sum_i I_i == 1`` automatically, so ``I`` is already
-  sum-normalised; ``T`` is normalised to unit sum by the caller.
+* **RSS** (Residual Sum of Squares, Eq. 2):
+  ``f_RSS = sum_i (I_i / P_inc - T_i)^2`` with total-sum normalisation,
+  where ``P_inc = sum(abs(amp)**2)`` is frozen incident power and ``T`` is
+  normalised to unit sum by the caller.
 
 The analytic gradient (paper Eq. 4 / Hamamatsu p5) is, for any cost ``f(I)``::
 
@@ -87,16 +87,53 @@ def foi_cost_grad(phase_nn, amp, T_nat, oversample, xp=np):
 
 
 def rss_cost_grad(phase_nn, amp, T_nat, oversample, xp=np):
-    """RSS cost and gradient, natural ordering. ``T_nat`` should be sum-normalised."""
+    """RSS cost and gradient in natural ordering.
+
+    ``T_nat`` must be unit-sum. Intensity is divided by frozen incident power,
+    preserving historical values and gradients for unit-power amplitudes.
+    """
     n = amp.shape[0]
     m = n * oversample
     psi, Psi, I = _forward_natural(phase_nn, amp, oversample, xp=xp)
-    # I already sums to 1 (energy conservation); T_nat normalised by caller.
-    diff = I - T_nat
+    incident_power = xp.sum(xp.abs(amp) ** 2)
+    if float(incident_power) <= 0:
+        raise ValueError("incident power must be positive")
+    diff = I / incident_power - T_nat
     f = float(xp.sum(diff * diff))
-    dfdI = 2.0 * diff
+    dfdI = 2.0 * diff / incident_power
     grad = _grad_from_dfdI(dfdI, Psi, psi, m, n, xp=xp)
     return f, grad
+
+
+def prepared_cost_grad(
+    phase_nn,
+    amp,
+    prepared,
+    oversample,
+    xp=np,
+    return_intensity=False,
+):
+    """Evaluate a prepared intensity objective and its phase gradient."""
+    n = amp.shape[0]
+    m = n * oversample
+    psi, Psi, intensity = _forward_natural(
+        phase_nn,
+        amp,
+        oversample,
+        xp=xp,
+    )
+    value, dfdI = prepared.value_and_dfdI(np.asarray(intensity))
+    gradient = _grad_from_dfdI(
+        xp.asarray(dfdI),
+        Psi,
+        psi,
+        m,
+        n,
+        xp=xp,
+    )
+    if return_intensity:
+        return float(value), gradient, np.asarray(intensity)
+    return float(value), gradient
 
 
 COST_GRAD = {"FOI": foi_cost_grad, "RSS": rss_cost_grad}

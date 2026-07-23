@@ -3,6 +3,8 @@ import dataclasses
 import numpy as np
 import pytest
 
+from foitweezers.forward import make_aperture
+from foitweezers.losses import prepared_cost_grad, rss_cost_grad
 from foitweezers.objectives import (
     ObjectiveSpec,
     ObjectiveStage,
@@ -12,6 +14,7 @@ from foitweezers.objectives import (
     build_target_regions,
     prepare_objective,
 )
+from foitweezers.targets import square_lattice_target
 
 
 def _fixture():
@@ -247,3 +250,98 @@ def test_guard_weight_requires_nonempty_guard_region():
             2,
             "centered",
         )
+
+
+def test_prepared_phase_gradient_matches_finite_difference():
+    n, oversample = 12, 3
+    amp = make_aperture(n, radius_px=5)
+    target, positions, _ = square_lattice_target(
+        n * oversample,
+        6,
+        n_spots=2,
+    )
+    regions = build_target_regions(
+        target.shape,
+        positions,
+        SpotAperture(2.0, 1.0, 1.0, "fixture"),
+        guard_radius_px=2.0,
+        pattern_roi=PatternROI((10.0, 26.0, 10.0, 26.0)),
+    )
+    prepared = prepare_objective(
+        ObjectiveSpec(
+            base="FOI",
+            regions=regions,
+            efficiency_weight=0.25,
+            imbalance_weight=0.05,
+            guard_weight=0.1,
+        ),
+        target,
+        amp,
+        oversample,
+        "natural",
+    )
+    phase = np.random.default_rng(3).uniform(
+        0,
+        2 * np.pi,
+        amp.shape,
+    )
+    _, gradient = prepared_cost_grad(
+        phase,
+        amp,
+        prepared,
+        oversample,
+    )
+    epsilon = 1e-6
+    for row, col in [(3, 4), (5, 7), (8, 6)]:
+        plus = phase.copy()
+        minus = phase.copy()
+        plus[row, col] += epsilon
+        minus[row, col] -= epsilon
+        numeric = (
+            prepared_cost_grad(
+                plus,
+                amp,
+                prepared,
+                oversample,
+            )[0]
+            - prepared_cost_grad(
+                minus,
+                amp,
+                prepared,
+                oversample,
+            )[0]
+        ) / (2 * epsilon)
+        assert gradient[row, col] == pytest.approx(
+            numeric,
+            abs=1e-6,
+        )
+
+
+def test_legacy_rss_uses_explicit_incident_power():
+    n, oversample = 12, 3
+    amp = 2.5 * make_aperture(n, radius_px=5)
+    target, _, _ = square_lattice_target(
+        n * oversample,
+        6,
+        n_spots=2,
+    )
+    target = np.fft.ifftshift(target / target.sum())
+    phase = np.random.default_rng(4).uniform(
+        0,
+        2 * np.pi,
+        amp.shape,
+    )
+    value, gradient = rss_cost_grad(
+        phase,
+        amp,
+        target,
+        oversample,
+    )
+    scaled_value, scaled_gradient = rss_cost_grad(
+        phase,
+        amp / 2.5,
+        target,
+        oversample,
+    )
+    assert value == pytest.approx(scaled_value)
+    assert np.max(np.abs(gradient - scaled_gradient)) < 1e-10
