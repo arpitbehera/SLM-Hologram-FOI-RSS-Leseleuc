@@ -509,3 +509,303 @@ def build_target_regions(
         guard_radius_px=float(guard_radius_px),
         pattern_roi=pattern_roi,
     )
+
+
+@dataclass(frozen=True)
+class ObjectiveSpec:
+    base: str
+    regions: TargetRegions | None = None
+    efficiency_weight: float = 0.0
+    imbalance_weight: float = 0.0
+    guard_weight: float = 0.0
+    efficiency_floor: float = 0.01
+
+
+@dataclass(frozen=True)
+class ObjectiveStage:
+    objective: ObjectiveSpec
+    iterations: int
+
+    def __post_init__(self):
+        if self.iterations < 1:
+            raise ValueError("stage iterations must be positive")
+
+
+@dataclass(frozen=True)
+class PreparedObjective:
+    base: str | None
+    target: np.ndarray
+    incident_power: float
+    shape: tuple[int, int]
+    ordering: Ordering
+    spot_indices: np.ndarray
+    spot_labels: np.ndarray
+    guard_indices: np.ndarray
+    efficiency_weight: float
+    imbalance_weight: float
+    guard_weight: float
+    efficiency_floor: float
+    point_only: bool = False
+
+    def value(self, intensity: np.ndarray) -> float:
+        return self._evaluate_intensity(
+            intensity,
+            with_derivative=False,
+        )[0]
+
+    def value_and_dfdI(self, intensity: np.ndarray):
+        return self._evaluate_intensity(
+            intensity,
+            with_derivative=True,
+        )
+
+    def _evaluate_intensity(self, intensity, with_derivative):
+        intensity = np.asarray(intensity, dtype=np.float64)
+        if intensity.shape != self.shape:
+            raise ValueError(
+                f"intensity shape {intensity.shape} does not match "
+                f"{self.shape}"
+            )
+        if not np.all(np.isfinite(intensity)):
+            raise ValueError("intensity must contain finite values")
+        if self.point_only:
+            return (
+                -float(np.sum(self.target * intensity))
+                / self.incident_power,
+                (
+                    -self.target / self.incident_power
+                    if with_derivative
+                    else None
+                ),
+            )
+        derivative = (
+            np.zeros_like(intensity) if with_derivative else None
+        )
+        if self.base == "FOI":
+            intensity_norm = np.linalg.norm(intensity)
+            if intensity_norm == 0:
+                raise ValueError("FOI intensity norm must be nonzero")
+            normalized_intensity = intensity / intensity_norm
+            value = -float(
+                np.sum(normalized_intensity * self.target)
+            )
+            if with_derivative:
+                derivative += (
+                    -self.target - value * normalized_intensity
+                ) / intensity_norm
+        else:
+            difference = intensity / self.incident_power - self.target
+            value = float(np.sum(difference * difference))
+            if with_derivative:
+                derivative += 2.0 * difference / self.incident_power
+
+        flat_intensity = intensity.ravel()
+        flat_derivative = (
+            derivative.ravel() if with_derivative else None
+        )
+        if self.efficiency_weight:
+            trap_efficiency = (
+                np.sum(flat_intensity[self.spot_indices])
+                / self.incident_power
+            )
+            value -= self.efficiency_weight * trap_efficiency
+            if with_derivative:
+                flat_derivative[self.spot_indices] -= (
+                    self.efficiency_weight / self.incident_power
+                )
+        if self.imbalance_weight:
+            powers = (
+                np.bincount(
+                    self.spot_labels,
+                    weights=flat_intensity[self.spot_indices],
+                    minlength=int(self.spot_labels.max()) + 1,
+                )
+                / self.incident_power
+            )
+            trap_efficiency = float(np.sum(powers))
+            residual = powers - trap_efficiency / powers.size
+            squared = float(np.sum(residual * residual))
+            denominator = trap_efficiency + self.efficiency_floor
+            imbalance = (
+                powers.size * squared / (denominator * denominator)
+            )
+            value += self.imbalance_weight * imbalance
+            if with_derivative:
+                derivative_by_spot = (
+                    2.0
+                    * powers.size
+                    * (residual * denominator - squared)
+                    / denominator**3
+                )
+                flat_derivative[self.spot_indices] += (
+                    self.imbalance_weight
+                    * derivative_by_spot[self.spot_labels]
+                    / self.incident_power
+                )
+        if self.guard_weight:
+            value += (
+                self.guard_weight
+                * np.sum(flat_intensity[self.guard_indices])
+                / self.incident_power
+            )
+            if with_derivative:
+                flat_derivative[self.guard_indices] += (
+                    self.guard_weight / self.incident_power
+                )
+        if not np.isfinite(value):
+            raise ValueError("objective value must be finite")
+        return value, derivative
+
+
+def prepare_objective(
+    spec: ObjectiveSpec,
+    target_centered: np.ndarray,
+    amp: np.ndarray,
+    oversample: int,
+    ordering: Ordering,
+) -> PreparedObjective:
+    if spec.base not in {"FOI", "RSS"}:
+        raise ValueError("objective base must be 'FOI' or 'RSS'")
+    if ordering not in {"natural", "centered"}:
+        raise ValueError(f"unknown ordering {ordering!r}")
+    oversample = _validated_oversample(oversample)
+    weights = (
+        spec.efficiency_weight,
+        spec.imbalance_weight,
+        spec.guard_weight,
+    )
+    if any(not np.isfinite(weight) for weight in weights):
+        raise ValueError("objective weights must be finite")
+    if any(weight < 0 for weight in weights):
+        raise ValueError("objective weights must be nonnegative")
+    if not np.isfinite(spec.efficiency_floor):
+        raise ValueError("efficiency_floor must be finite")
+    if spec.efficiency_floor <= 0:
+        raise ValueError("efficiency_floor must be positive")
+    if any(weights) and spec.regions is None:
+        raise ValueError("nonzero optional weights require regions")
+    amp = _validated_incident_amplitude(amp)
+    shape = (amp.shape[0] * oversample,) * 2
+    raw_target = np.asarray(target_centered)
+    if not np.isrealobj(raw_target):
+        raise ValueError("target intensity must be real")
+    target = np.asarray(raw_target, dtype=np.float64)
+    if target.shape != shape:
+        raise ValueError(
+            f"target shape {target.shape} does not match {shape}"
+        )
+    if (
+        not np.all(np.isfinite(target))
+        or np.any(target < 0)
+        or not np.any(target > 0)
+    ):
+        raise ValueError(
+            "target intensity must be finite, nonnegative, and nonzero"
+        )
+    if spec.regions is not None and spec.regions.shape != shape:
+        raise ValueError(
+            "region shape does not match far-field shape"
+        )
+    if (
+        spec.guard_weight
+        and spec.regions is not None
+        and spec.regions.guard_indices_centered.size == 0
+    ):
+        raise ValueError(
+            "nonzero guard_weight requires a nonempty Guard region"
+        )
+    if spec.imbalance_weight:
+        region_target_masses = np.bincount(
+            spec.regions.spot_labels,
+            weights=target.ravel()[
+                spec.regions.spot_indices_centered
+            ],
+            minlength=spec.regions.n_spots,
+        )
+        if (
+            np.any(region_target_masses <= 0)
+            or not np.allclose(
+                region_target_masses,
+                region_target_masses[0],
+                rtol=1e-12,
+                atol=0.0,
+            )
+        ):
+            raise ValueError(
+                "Spot imbalance requires equal target mass in every "
+                "Spot region"
+            )
+    incident_power = float(np.sum(np.abs(amp) ** 2))
+    if not np.isfinite(incident_power) or incident_power <= 0:
+        raise ValueError(
+            "incident power must be positive and finite"
+        )
+    target = (
+        np.fft.ifftshift(target)
+        if ordering == "natural"
+        else target.copy()
+    )
+    if spec.base == "FOI":
+        norm = float(np.linalg.norm(target))
+        target /= norm
+    else:
+        total = float(np.sum(target))
+        target /= total
+    target.flags.writeable = False
+    regions = spec.regions
+    empty = np.empty(0, dtype=np.int64)
+    empty.flags.writeable = False
+    return PreparedObjective(
+        base=spec.base,
+        target=target,
+        incident_power=incident_power,
+        shape=shape,
+        ordering=ordering,
+        spot_indices=(
+            regions.indices("spot", ordering)
+            if regions is not None
+            else empty
+        ),
+        spot_labels=(
+            regions.spot_labels if regions is not None else empty
+        ),
+        guard_indices=(
+            regions.indices("guard", ordering)
+            if regions is not None
+            else empty
+        ),
+        efficiency_weight=spec.efficiency_weight,
+        imbalance_weight=spec.imbalance_weight,
+        guard_weight=spec.guard_weight,
+        efficiency_floor=spec.efficiency_floor,
+    )
+
+
+def _prepare_point_ablation(
+    target_centered: np.ndarray,
+    amp: np.ndarray,
+    oversample: int,
+    ordering: Ordering,
+) -> PreparedObjective:
+    prepared = prepare_objective(
+        ObjectiveSpec(base="RSS"),
+        target_centered,
+        amp,
+        oversample,
+        ordering,
+    )
+    return PreparedObjective(
+        base=None,
+        target=prepared.target,
+        incident_power=prepared.incident_power,
+        shape=prepared.shape,
+        ordering=prepared.ordering,
+        spot_indices=prepared.spot_indices,
+        spot_labels=prepared.spot_labels,
+        guard_indices=prepared.guard_indices,
+        efficiency_weight=0.0,
+        imbalance_weight=0.0,
+        guard_weight=0.0,
+        efficiency_floor=prepared.efficiency_floor,
+        point_only=True,
+    )

@@ -1,0 +1,249 @@
+import dataclasses
+
+import numpy as np
+import pytest
+
+from foitweezers.objectives import (
+    ObjectiveSpec,
+    ObjectiveStage,
+    PatternROI,
+    SpotAperture,
+    _prepare_point_ablation,
+    build_target_regions,
+    prepare_objective,
+)
+
+
+def _fixture():
+    shape = (4, 4)
+    target = np.zeros(shape)
+    target[2, 1] = target[2, 3] = 1.0
+    regions = build_target_regions(
+        shape,
+        [(2, 1), (2, 3)],
+        SpotAperture(0.2, 0.1, 0.1, "fixture"),
+        guard_radius_px=1.0,
+        pattern_roi=PatternROI((1.0, 3.0, 0.0, 3.0)),
+    )
+    amp = np.ones((2, 2), dtype=float)
+    intensity = np.arange(1, 17, dtype=float).reshape(shape) / 100.0
+    return target, regions, amp, intensity
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        ObjectiveSpec(base="FOI"),
+        ObjectiveSpec(base="RSS"),
+        ObjectiveSpec(base="FOI", efficiency_weight=0.25),
+        ObjectiveSpec(
+            base="FOI",
+            efficiency_weight=0.25,
+            imbalance_weight=0.05,
+            guard_weight=0.1,
+        ),
+    ],
+)
+def test_intensity_gradient_matches_finite_difference(spec):
+    target, regions, amp, intensity = _fixture()
+    if any(
+        (
+            spec.efficiency_weight,
+            spec.imbalance_weight,
+            spec.guard_weight,
+        )
+    ):
+        spec = ObjectiveSpec(
+            base=spec.base,
+            regions=regions,
+            efficiency_weight=spec.efficiency_weight,
+            imbalance_weight=spec.imbalance_weight,
+            guard_weight=spec.guard_weight,
+        )
+    prepared = prepare_objective(
+        spec,
+        target,
+        amp,
+        oversample=2,
+        ordering="centered",
+    )
+    value, gradient = prepared.value_and_dfdI(intensity)
+    epsilon = 1e-7
+    for index in range(intensity.size):
+        plus = intensity.copy()
+        minus = intensity.copy()
+        plus.flat[index] += epsilon
+        minus.flat[index] -= epsilon
+        numeric = (
+            prepared.value_and_dfdI(plus)[0]
+            - prepared.value_and_dfdI(minus)[0]
+        ) / (2 * epsilon)
+        assert gradient.flat[index] == pytest.approx(
+            numeric,
+            abs=2e-7,
+        )
+    assert np.isfinite(value)
+
+
+def test_rss_global_optical_scaling_invariance():
+    target, _, amp, intensity = _fixture()
+    first = prepare_objective(
+        ObjectiveSpec(base="RSS"),
+        target,
+        amp,
+        2,
+        "centered",
+    )
+    scale = 3.5
+    second = prepare_objective(
+        ObjectiveSpec(base="RSS"),
+        target,
+        scale * amp,
+        2,
+        "centered",
+    )
+    assert first.value_and_dfdI(intensity)[0] == pytest.approx(
+        second.value_and_dfdI(scale * scale * intensity)[0]
+    )
+
+
+def test_zero_optional_weights_recover_base_exactly():
+    target, regions, amp, intensity = _fixture()
+    base = prepare_objective(
+        ObjectiveSpec(base="FOI"),
+        target,
+        amp,
+        2,
+        "centered",
+    )
+    composed = prepare_objective(
+        ObjectiveSpec(base="FOI", regions=regions),
+        target,
+        amp,
+        2,
+        "centered",
+    )
+    base_value, base_gradient = base.value_and_dfdI(intensity)
+    value, gradient = composed.value_and_dfdI(intensity)
+    assert value == base_value
+    assert np.array_equal(gradient, base_gradient)
+
+
+def test_imbalance_rejects_unequal_target_spot_masses():
+    target, regions, amp, _ = _fixture()
+    target[2, 3] = 2.0
+    with pytest.raises(ValueError, match="equal target mass"):
+        prepare_objective(
+            ObjectiveSpec(
+                base="FOI",
+                regions=regions,
+                imbalance_weight=0.05,
+            ),
+            target,
+            amp,
+            oversample=2,
+            ordering="centered",
+        )
+
+
+def test_point_ablation_is_internal_and_matches_formula():
+    target, _, amp, intensity = _fixture()
+    prepared = _prepare_point_ablation(
+        target,
+        amp,
+        oversample=2,
+        ordering="centered",
+    )
+    value, gradient = prepared.value_and_dfdI(intensity)
+    q = target / target.sum()
+    power = np.sum(amp * amp)
+    assert value == pytest.approx(-np.sum(q * intensity) / power)
+    assert np.array_equal(gradient, -q / power)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        np.zeros((4, 4)),
+        np.full((4, 4), -1.0),
+        np.full((4, 4), np.nan),
+        np.full((4, 4), np.inf),
+        np.ones((4, 4), dtype=np.complex128) * (1.0 + 1.0j),
+    ],
+)
+def test_target_intensity_must_be_physical(target):
+    _, _, amp, _ = _fixture()
+    with pytest.raises(ValueError, match="target intensity"):
+        prepare_objective(
+            ObjectiveSpec(base="FOI"),
+            target,
+            amp,
+            oversample=2,
+            ordering="centered",
+        )
+
+
+@pytest.mark.parametrize(
+    "spec,match",
+    [
+        (ObjectiveSpec(base="BAD"), "base"),
+        (
+            ObjectiveSpec(base="FOI", efficiency_weight=-1),
+            "nonnegative",
+        ),
+        (
+            ObjectiveSpec(base="FOI", efficiency_weight=np.nan),
+            "finite",
+        ),
+        (ObjectiveSpec(base="FOI", guard_weight=np.inf), "finite"),
+        (ObjectiveSpec(base="FOI", imbalance_weight=1), "regions"),
+        (ObjectiveSpec(base="FOI", guard_weight=1), "regions"),
+        (ObjectiveSpec(base="FOI", efficiency_floor=0), "positive"),
+        (
+            ObjectiveSpec(base="FOI", efficiency_floor=np.inf),
+            "finite",
+        ),
+    ],
+)
+def test_objective_validation(spec, match):
+    target, _, amp, _ = _fixture()
+    with pytest.raises(ValueError, match=match):
+        prepare_objective(spec, target, amp, 2, "centered")
+
+
+def test_stage_requires_positive_iterations():
+    with pytest.raises(ValueError, match="iterations"):
+        ObjectiveStage(ObjectiveSpec(base="RSS"), iterations=0)
+
+
+@pytest.mark.parametrize("oversample", [0, -1, 1.5, True])
+def test_objective_requires_positive_integer_oversampling(oversample):
+    target, _, amp, _ = _fixture()
+    with pytest.raises(ValueError, match="oversample"):
+        prepare_objective(
+            ObjectiveSpec(base="FOI"),
+            target,
+            amp,
+            oversample,
+            "centered",
+        )
+
+
+def test_guard_weight_requires_nonempty_guard_region():
+    target, regions, amp, _ = _fixture()
+    empty_guard = dataclasses.replace(
+        regions,
+        guard_indices_centered=np.empty(0, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="Guard region"):
+        prepare_objective(
+            ObjectiveSpec(
+                base="FOI",
+                regions=empty_guard,
+                guard_weight=0.1,
+            ),
+            target,
+            amp,
+            2,
+            "centered",
+        )
