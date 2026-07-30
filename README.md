@@ -205,10 +205,12 @@ recommendation whose conclusion changes.
 
 `slmsuite` (vendored at `docs/refs/slmsuite`) is the framework for the GPU path,
 Zernike aberrations, spot fitting, and analysis. Its `Hologram.optimize(
-method="CG", loss=...)` accepts a custom torch loss — we plug in `FOILoss`
-(`src/foitweezers/losses.py`). Note slmsuite's `"CG"` is Adam gradient descent,
-not strict CGM, so the **`scipy` backend is the faithful reproduction**; the
-torch/slmsuite backends are the GPU-accelerated approximations.
+method="CG", loss=...)` accepts a custom torch loss; `design_cgh` supplies the
+prepared `_SlmsuiteObjective` adapter so legacy and structured objectives share
+the same semantics. `FOILoss` remains a lower-level legacy helper. Note
+slmsuite's `"CG"` is Adam gradient descent, not strict CGM, so the **`scipy`
+backend is the faithful reproduction**; the torch/slmsuite backends are the
+GPU-accelerated approximations.
 
 ## Install & run
 
