@@ -114,17 +114,17 @@ selection record, then confirmation tests at most three selections with paired
 per-scenario bootstrap gates:
 
 ```bash
-rtk python scripts/benchmark_efficiency_objectives.py screen
-rtk python scripts/benchmark_efficiency_objectives.py confirm
+python scripts/benchmark_efficiency_objectives.py screen
+python scripts/benchmark_efficiency_objectives.py confirm
 ```
 
 For a quick artifact smoke test:
 
 ```bash
-rtk python scripts/benchmark_efficiency_objectives.py screen \
+python scripts/benchmark_efficiency_objectives.py screen \
   --preset tiny --allow-dirty \
   --output-dir outputs/efficiency_benchmark_smoke
-rtk python scripts/benchmark_efficiency_objectives.py confirm \
+python scripts/benchmark_efficiency_objectives.py confirm \
   --preset tiny --allow-dirty \
   --output-dir outputs/efficiency_benchmark_smoke
 ```
@@ -156,6 +156,12 @@ python scripts/fig3.py   --preset tiny     # quick CPU smoke (minutes)
 python scripts/fig3.py   --preset tiny --illumination tophat  # previous flat-top default
 python scripts/run_all.py --preset tiny    # Fig1b + Fig3 + Table I -> outputs/
 ```
+
+The test suite covers forward-model energy conservation, FOI/RSS regressions,
+finite-difference gradients, PyTorch autodiff/backend parity, triangular targets,
+warm-started stages, calibrated Spot/Pattern/Guard regions, explicit efficiency
+metrics, objective validation, numerical stability, benchmark preregistration and
+selection gates, artifact lineage, and CLI smoke paths.
 
 ### Presets (runtime vs fidelity)
 
@@ -366,9 +372,12 @@ callback); chained `torch`/`slmsuite` runs still stage correctly but emit no plo
 ## Layout
 
 ```
-src/foitweezers/   config, forward, targets, losses, design, metrics, aberration, io
-scripts/           fig1b.py, fig3.py, table1.py, run_all.py, optimize_mask.py
-tests/             gradient/forward/metrics + torch autodiff checks
+src/foitweezers/   config, forward, targets, losses, objectives, design, metrics,
+                   benchmark, aberration, and I/O
+scripts/           figure/table reproduction, mask optimization, and the
+                   preregistered efficiency-objective benchmark
+tests/             forward/gradient/autodiff, lattice/staging, objective-region,
+                   efficiency-metric, benchmark-protocol, artifact, and CLI checks
 outputs/           generated figures, tables, arrays
 docs/refs/         papers + slmsuite reference checkout
 ```
