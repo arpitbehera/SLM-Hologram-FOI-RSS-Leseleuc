@@ -63,9 +63,14 @@ CSV_HEADERS = (
     "rss_cost",
     "pattern_efficiency",
     "trap_efficiency",
+    "trap_region_power",
+    "disjoint_spot_powers",
+    "out_of_spot_power",
     "trap_efficiency_75",
     "trap_efficiency_125",
     "disjoint_uniformity",
+    "disjoint_uniformity_75",
+    "disjoint_uniformity_125",
     "guard_power",
     "guard_power_75",
     "guard_power_125",
@@ -75,6 +80,8 @@ CSV_HEADERS = (
     "optimizer_iterations",
     "objective_gradient_evaluations",
     "forward_ffts",
+    "measurement_forward_ffts",
+    "total_forward_ffts",
     "inverse_ffts",
     "wall_seconds",
     "peak_cpu_bytes",
@@ -125,7 +132,7 @@ def _file_sha256(path: Path):
 
 def _git(args, *, binary=False):
     completed = subprocess.run(
-        ["rtk", "proxy", "git", *args],
+        ["git", *args],
         cwd=REPO_ROOT,
         check=True,
         capture_output=True,
@@ -355,10 +362,11 @@ def _write_csv(path: Path, rows):
         writer.writeheader()
         for row in rows:
             values = dict(row)
-            values["history"] = json.dumps(
-                values["history"],
-                separators=(",", ":"),
-            )
+            for name in ("disjoint_spot_powers", "history"):
+                values[name] = json.dumps(
+                    values[name],
+                    separators=(",", ":"),
+                )
             writer.writerow(values)
         temporary = Path(handle.name)
     os.replace(temporary, path)
@@ -523,8 +531,9 @@ def _write_screening_reports(directory, rows):
 def _decision_candidates(decisions):
     return [
         identity
-        for identity in decisions
-        if identity != "recommendation"
+        for identity, decision in decisions.items()
+        if isinstance(decision, dict)
+        and "scenarios" in decision
     ]
 
 
@@ -657,6 +666,11 @@ def _plot_shape_deltas(path, decisions):
 
 
 def _noninferiority_markdown(decisions):
+    sensitivity = decisions["sensitivity"]
+    spot_sensitive = sensitivity["spot_aperture"][
+        "sensitive"
+    ]
+    guard = sensitivity["guard_radius"]
     lines = [
         "# Confirmation Noninferiority",
         "",
@@ -664,6 +678,23 @@ def _noninferiority_markdown(decisions):
             "Gates: cosine upper <= 0.01; disjoint-uniformity "
             "upper <= 0.01; VP upper <= 0.02; Trap-efficiency "
             "lower > 0."
+        ),
+        "",
+        (
+            "Spot-aperture sensitivity: "
+            f"{'SENSITIVE' if spot_sensitive else 'stable'}"
+        ),
+        (
+            "Guard-radius sensitivity for the recommendation: "
+            + (
+                "SENSITIVE"
+                if guard["sensitive"]
+                else (
+                    "stable"
+                    if guard["applies_to_recommendation"]
+                    else "not applicable"
+                )
+            )
         ),
         "",
     ]
@@ -898,6 +929,11 @@ def _confirmation_summary(
     rows,
     decisions,
 ):
+    sensitivity = decisions["sensitivity"]
+    spot_sensitive = sensitivity["spot_aperture"][
+        "sensitive"
+    ]
+    guard = sensitivity["guard_radius"]
     if dirty:
         result = (
             "Exploratory dirty-worktree run; no recommendation."
@@ -907,7 +943,20 @@ def _confirmation_summary(
             "Exploratory mismatched-lineage run; no recommendation."
         )
     elif canonical_eligible and recommendation is not None:
-        result = f"Recommended candidate: {recommendation}"
+        qualifiers = []
+        if spot_sensitive:
+            qualifiers.append("Spot-aperture-sensitive")
+        if guard["sensitive"]:
+            qualifiers.append("Guard-radius-sensitive")
+        qualification = (
+            f" ({', '.join(qualifiers)})"
+            if qualifiers
+            else ""
+        )
+        result = (
+            f"Recommended candidate: {recommendation}"
+            f"{qualification}"
+        )
     else:
         result = "No candidate met every confirmation gate."
     spacings = sorted(
@@ -959,7 +1008,10 @@ Reported values are `nominal/resolved`: {spacing_text}.
 
 Every optimized result is remeasured at 75% and 125% Spot aperture width.
 Guard sensitivity uses 0.75 and 1.25 Airy radii while keeping Spot aperture and
-Pattern ROI fixed.
+Pattern ROI fixed. Spot-aperture conclusions are
+{"sensitive" if spot_sensitive else "stable"}; Guard-radius sensitivity for the
+recommendation is
+{"sensitive" if guard["sensitive"] else ("stable" if guard["applies_to_recommendation"] else "not applicable")}.
 
 ## Scaling
 
@@ -1115,6 +1167,12 @@ def _confirm(args):
     manifest["status"] = "complete"
     manifest["result_rows"] = len(rows)
     manifest["recommendation"] = recommendation
+    manifest["spot_aperture_sensitive"] = decisions[
+        "sensitivity"
+    ]["spot_aperture"]["sensitive"]
+    manifest["guard_radius_sensitive"] = decisions[
+        "sensitivity"
+    ]["guard_radius"]["sensitive"]
     _write_json(manifest_path, manifest)
     return 0
 

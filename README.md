@@ -88,6 +88,26 @@ phase = design_cgh(
 )
 ```
 
+Warm-started objective schedules use explicit `ObjectiveStage` entries. Each
+stage receives the preceding stage's continuous phase:
+
+```python
+from foitweezers import ObjectiveStage
+
+stages = (
+    ObjectiveStage(ObjectiveSpec(base="RSS"), iterations=20),
+    ObjectiveStage(
+        ObjectiveSpec(
+            base="FOI",
+            regions=regions,
+            efficiency_weight=0.25,
+        ),
+        iterations=40,
+    ),
+)
+phase = design_cgh(target, amp, oversample, stages=stages)
+```
+
 `method`, `objective`, and `stages` are mutually exclusive. EFOI and MULTI are
 benchmark/report labels derived from `ObjectiveSpec`; they are not public method
 aliases. Target-point overlap is a private, screening-only ablation.
@@ -106,6 +126,25 @@ New metrics keep distinct physical meanings:
 Normalized metrics require explicit incident power; they never infer it from a
 cropped image sum. Legacy `efficiency` and overlapping-window metrics remain
 available for reproduction compatibility.
+
+Evaluate every explicit region metric together, or import the individual
+functions from `foitweezers.metrics`:
+
+```python
+import numpy as np
+
+from foitweezers import reproduce_intensity
+from foitweezers.metrics import evaluate_objective_metrics
+
+intensity = reproduce_intensity(phase, amp, oversample, shift=True)
+incident_power = float(np.sum(np.abs(amp) ** 2))
+metrics = evaluate_objective_metrics(
+    intensity,
+    regions,
+    incident_power,
+)
+print(metrics["pattern_efficiency"], metrics["trap_efficiency"])
+```
 
 ### Preregistered benchmark
 
@@ -133,6 +172,34 @@ Canonical confirmation requires a clean worktree and sequential `--jobs 1`.
 `--allow-dirty` produces exploratory diagnostics and never emits a
 recommendation. Any passing result is a small-mask numerical recommendation,
 not a full-scale or experimental claim.
+
+Generated artifacts are reproducible and remain under the gitignored `outputs/`
+tree:
+
+```text
+outputs/efficiency_benchmark/
+  manifest.json
+  summary.md
+  screening/
+    results.csv
+    selection.json
+    pareto_by_scenario.png
+    convergence_by_scenario.png
+    runtime_memory.png
+  confirmation/
+    results.csv
+    decisions.json
+    noninferiority.md
+    efficiency_gain_by_scenario.png
+    shape_deltas_by_scenario.png
+    pareto_by_scenario.png
+    runtime_memory.png
+```
+
+The CSV rows include complete explicit region metrics, optimizer and measurement
+FFT counts, wall time, and isolated peak-memory measurements. Confirmation
+reports repeat Spot-aperture and Guard-radius sensitivity checks and qualify any
+recommendation whose conclusion changes.
 
 ## Relationship to slmsuite
 

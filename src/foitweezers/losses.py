@@ -15,7 +15,8 @@ The analytic gradient (paper Eq. 4 / Hamamatsu p5) is, for any cost ``f(I)``::
     df/dtheta_j = 2 * Im[ conj(psi_j) * crop_NN( IFFT( (df/dI) * Psi ) )_j ]
 
 with FFTs taken in ``norm="ortho"`` so that ``sum_i u*_ij X_i == IFFT(X)_j``.
-For FOI, ``df/dI = (-Ttilde + f * Itilde) / N_I``; for RSS, ``df/dI = 2 (I - T)``.
+For FOI, ``df/dI = (-Ttilde - f * Itilde) / N_I``. For RSS,
+``df/dI = 2 * (I / P_inc - T) / P_inc``.
 
 All arrays are in **natural FFT ordering** (not fftshifted). Build the target with
 :func:`foitweezers.targets.square_lattice_target` (centered) and ``ifftshift`` it

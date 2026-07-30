@@ -1,5 +1,8 @@
 import copy
+import csv
 import json
+import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -7,6 +10,7 @@ import sys
 import numpy as np
 import pytest
 
+import foitweezers.benchmark as benchmark
 from foitweezers.benchmark import (
     CONFIRMATION_SCENARIOS,
     SCREENING_SCENARIOS,
@@ -20,6 +24,18 @@ from foitweezers.benchmark import (
     select_screening_candidates,
     tiny_screening_cases,
 )
+
+
+def test_benchmark_git_commands_do_not_require_rtk(monkeypatch):
+    git = shutil.which("git")
+    assert git is not None
+    monkeypatch.setenv("PATH", os.path.dirname(git))
+    namespace = runpy.run_path(
+        "scripts/benchmark_efficiency_objectives.py"
+    )
+    assert namespace["_git"](["rev-parse", "--is-inside-work-tree"]).strip() == (
+        "true"
+    )
 
 
 def test_screening_matrix_matches_preregistered_protocol():
@@ -62,8 +78,22 @@ def _row(scenario, objective, seed, **overrides):
         "disjoint_uniformity": 0.05,
         "vp_ratio": 0.10,
         "trap_efficiency": 0.20,
+        "guard_power": 0.10,
     }
     values.update(overrides)
+    for suffix in ("75", "125"):
+        values.setdefault(
+            f"disjoint_uniformity_{suffix}",
+            values["disjoint_uniformity"],
+        )
+        values.setdefault(
+            f"trap_efficiency_{suffix}",
+            values["trap_efficiency"],
+        )
+        values.setdefault(
+            f"guard_power_{suffix}",
+            values["guard_power"],
+        )
     return values
 
 
@@ -185,6 +215,82 @@ def test_confirmation_recommends_best_worst_scenario_gain():
     decisions = confirm_candidates(rows, bootstrap_seed=20260722)
     assert decisions["EFOI-0.25"]["passes"] is True
     assert decisions["recommendation"] == "EFOI-0.25"
+    assert (
+        decisions["sensitivity"]["spot_aperture"]["sensitive"]
+        is False
+    )
+
+
+def test_confirmation_marks_spot_aperture_sensitive_recommendation():
+    rows = _confirmation_rows_fixture()
+    for row in rows:
+        if row["objective"] == "EFOI-0.25":
+            row["trap_efficiency_75"] = 0.15
+    decisions = confirm_candidates(rows, bootstrap_seed=20260722)
+    sensitivity = decisions["sensitivity"]["spot_aperture"]
+    assert decisions["recommendation"] == "EFOI-0.25"
+    assert sensitivity["75"]["recommendation"] is None
+    assert sensitivity["125"]["recommendation"] == "EFOI-0.25"
+    assert sensitivity["sensitive"] is True
+
+
+def test_confirmation_marks_guard_radius_sensitive_candidate():
+    rows = _confirmation_rows_fixture()
+    for row in rows:
+        if row["objective"] == "EFOI-0.25":
+            row["objective"] = "MULTI-0.25-0.01-0.05"
+            row["guard_power"] = 0.08
+            row["guard_power_75"] = 0.12
+            row["guard_power_125"] = 0.07
+    decisions = confirm_candidates(
+        rows,
+        bootstrap_seed=20260722,
+        expected_objectives=(
+            "FOI",
+            "RSS",
+            "MULTI-0.25-0.01-0.05",
+        ),
+    )
+    sensitivity = decisions["sensitivity"]["guard_radius"]
+    assert sensitivity["applies_to_recommendation"] is True
+    assert sensitivity["sensitive"] is True
+    assert (
+        sensitivity["candidates"]["MULTI-0.25-0.01-0.05"][
+            "75"
+        ]["all_scenarios_reduce_guard_power"]
+        is False
+    )
+
+
+def test_confirmation_reports_sensitivity_qualification():
+    rows = _confirmation_rows_fixture()
+    for row in rows:
+        if row["objective"] == "EFOI-0.25":
+            row["trap_efficiency_75"] = 0.15
+    decisions = confirm_candidates(rows, bootstrap_seed=20260722)
+    namespace = runpy.run_path(
+        "scripts/benchmark_efficiency_objectives.py"
+    )
+    noninferiority = namespace["_noninferiority_markdown"](
+        decisions
+    )
+    assert "Spot-aperture sensitivity: SENSITIVE" in noninferiority
+    summary = namespace["_confirmation_summary"](
+        canonical_eligible=True,
+        dirty=False,
+        lineage_mismatch=False,
+        recommendation=decisions["recommendation"],
+        rows=[
+            {
+                "nominal_spacing": 1.8,
+                "resolved_spacing": 1.8,
+                "optimizer_iterations": 1,
+                "objective_gradient_evaluations": 1,
+            }
+        ],
+        decisions=decisions,
+    )
+    assert "Spot-aperture-sensitive" in summary
 
 
 def _damaged_confirmation_rows_fixture(damage):
@@ -303,8 +409,60 @@ def test_run_record_accounts_for_fft_and_memory():
         row["inverse_ffts"]
         == row["objective_gradient_evaluations"]
     )
+    assert row["measurement_forward_ffts"] == 1
+    assert row["total_forward_ffts"] == row["forward_ffts"] + 1
     assert row["wall_seconds"] >= 0
     assert row["peak_cpu_bytes"] > 0
+
+
+def test_run_record_persists_complete_explicit_metrics():
+    _, resolved = _resolved_tiny_foi()
+    row = run_resolved_case(resolved)
+    assert row["trap_region_power"] == pytest.approx(
+        sum(row["disjoint_spot_powers"])
+    )
+    assert row["out_of_spot_power"] == pytest.approx(
+        1.0 - row["trap_efficiency"]
+    )
+    assert np.isfinite(row["disjoint_uniformity_75"])
+    assert np.isfinite(row["disjoint_uniformity_125"])
+
+
+def test_csv_json_encodes_disjoint_spot_powers(tmp_path):
+    namespace = runpy.run_path(
+        "scripts/benchmark_efficiency_objectives.py"
+    )
+    row = {
+        header: None for header in namespace["CSV_HEADERS"]
+    }
+    row["history"] = [1.0, 0.5]
+    row["disjoint_spot_powers"] = [0.1, 0.2]
+    path = tmp_path / "results.csv"
+    namespace["_write_csv"](path, [row])
+    with path.open(newline="", encoding="utf-8") as handle:
+        written = next(csv.DictReader(handle))
+    assert json.loads(written["disjoint_spot_powers"]) == [0.1, 0.2]
+
+
+class _FakeResource:
+    RUSAGE_SELF = object()
+
+    @staticmethod
+    def getrusage(who):
+        assert who is _FakeResource.RUSAGE_SELF
+        return type("Usage", (), {"ru_maxrss": 7})()
+
+
+def test_peak_cpu_bytes_uses_platform_units_and_fallback():
+    assert benchmark._peak_cpu_bytes(resource_module=None) == 0
+    assert benchmark._peak_cpu_bytes(
+        resource_module=_FakeResource,
+        platform_name="linux",
+    ) == 7 * 1024
+    assert benchmark._peak_cpu_bytes(
+        resource_module=_FakeResource,
+        platform_name="darwin",
+    ) == 7
 
 
 def test_sensitivity_regions_change_one_factor_at_a_time():

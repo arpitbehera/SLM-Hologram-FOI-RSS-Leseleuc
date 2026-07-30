@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import resource
+import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from itertools import product
@@ -38,6 +38,27 @@ BOOTSTRAP_SEED = 20260722
 COSINE_MARGIN = 0.01
 UNIFORMITY_MARGIN = 0.01
 VP_MARGIN = 0.02
+_AUTO_RESOURCE = object()
+
+
+def _peak_cpu_bytes(
+    resource_module=_AUTO_RESOURCE,
+    platform_name=None,
+):
+    if resource_module is _AUTO_RESOURCE:
+        try:
+            import resource as resource_module
+        except ImportError:
+            return 0
+    if resource_module is None:
+        return 0
+    maximum = resource_module.getrusage(
+        resource_module.RUSAGE_SELF
+    ).ru_maxrss
+    if platform_name is None:
+        platform_name = sys.platform
+    scale = 1 if platform_name == "darwin" else 1024
+    return int(maximum * scale)
 
 
 @dataclass(frozen=True)
@@ -998,12 +1019,7 @@ def run_resolved_case(
         lattice=case.lattice,
     )
     elapsed = time.perf_counter() - start
-    peak_cpu_bytes = int(
-        resource.getrusage(
-            resource.RUSAGE_SELF
-        ).ru_maxrss
-        * 1024
-    )
+    peak_cpu_bytes = _peak_cpu_bytes()
     peak_gpu_bytes = 0
     try:
         import torch
@@ -1035,9 +1051,21 @@ def run_resolved_case(
             "pattern_efficiency"
         ],
         "trap_efficiency": primary["trap_efficiency"],
+        "trap_region_power": primary["trap_region_power"],
+        "disjoint_spot_powers": [
+            float(value)
+            for value in primary["disjoint_spot_powers"]
+        ],
+        "out_of_spot_power": primary["out_of_spot_power"],
         "trap_efficiency_75": narrow["trap_efficiency"],
         "trap_efficiency_125": wide["trap_efficiency"],
         "disjoint_uniformity": primary[
+            "disjoint_uniformity"
+        ],
+        "disjoint_uniformity_75": narrow[
+            "disjoint_uniformity"
+        ],
+        "disjoint_uniformity_125": wide[
             "disjoint_uniformity"
         ],
         "guard_power": primary["guard_power"],
@@ -1051,6 +1079,8 @@ def run_resolved_case(
             "objective_gradient_evaluations"
         ],
         "forward_ffts": info["forward_ffts"],
+        "measurement_forward_ffts": 1,
+        "total_forward_ffts": info["forward_ffts"] + 1,
         "inverse_ffts": info["inverse_ffts"],
         "wall_seconds": elapsed,
         "peak_cpu_bytes": peak_cpu_bytes,
@@ -1074,8 +1104,15 @@ CONFIRMATION_SCENARIOS = tuple(
 _REQUIRED_METRICS = (
     "cosine_similarity",
     "disjoint_uniformity",
+    "disjoint_uniformity_75",
+    "disjoint_uniformity_125",
     "vp_ratio",
     "trap_efficiency",
+    "trap_efficiency_75",
+    "trap_efficiency_125",
+    "guard_power",
+    "guard_power_75",
+    "guard_power_125",
 )
 
 
@@ -1169,7 +1206,11 @@ def _paired_differences(
     scenario,
     objective,
     seeds,
+    *,
+    spot_suffix="",
 ):
+    uniformity_metric = f"disjoint_uniformity{spot_suffix}"
+    efficiency_metric = f"trap_efficiency{spot_suffix}"
     foi_rows = [
         indexed[(scenario, "FOI", seed)] for seed in seeds
     ]
@@ -1190,8 +1231,8 @@ def _paired_differences(
         ),
         "uniformity_increase": np.asarray(
             [
-                float(candidate["disjoint_uniformity"])
-                - float(foi["disjoint_uniformity"])
+                float(candidate[uniformity_metric])
+                - float(foi[uniformity_metric])
                 for foi, candidate in zip(
                     foi_rows,
                     candidate_rows,
@@ -1210,14 +1251,178 @@ def _paired_differences(
         ),
         "trap_efficiency_gain": np.asarray(
             [
-                float(candidate["trap_efficiency"])
-                - float(foi["trap_efficiency"])
+                float(candidate[efficiency_metric])
+                - float(foi[efficiency_metric])
                 for foi, candidate in zip(
                     foi_rows,
                     candidate_rows,
                 )
             ]
         ),
+    }
+
+
+def _confirmation_analysis(
+    indexed,
+    candidates,
+    scenarios,
+    seeds,
+    *,
+    spot_suffix,
+    bootstrap_seed,
+    bootstrap_replicates,
+):
+    decisions = {}
+    passing = []
+    for candidate in sorted(candidates):
+        scenario_decisions = {}
+        candidate_passes = True
+        trap_lowers = []
+        for scenario in scenarios:
+            differences = _paired_differences(
+                indexed,
+                scenario,
+                candidate,
+                seeds,
+                spot_suffix=spot_suffix,
+            )
+            bounds = {
+                name: paired_bootstrap_bounds(
+                    values,
+                    replicates=bootstrap_replicates,
+                    seed=bootstrap_seed,
+                )
+                for name, values in differences.items()
+            }
+            gates = {
+                "cosine": (
+                    bounds["cosine_decrease"]["upper"]
+                    <= COSINE_MARGIN
+                ),
+                "uniformity": (
+                    bounds["uniformity_increase"]["upper"]
+                    <= UNIFORMITY_MARGIN
+                ),
+                "vp": (
+                    bounds["vp_increase"]["upper"]
+                    <= VP_MARGIN
+                ),
+                "trap_efficiency": (
+                    bounds["trap_efficiency_gain"]["lower"]
+                    > 0
+                ),
+            }
+            scenario_passes = all(gates.values())
+            candidate_passes &= scenario_passes
+            trap_lowers.append(
+                bounds["trap_efficiency_gain"]["lower"]
+            )
+            scenario_decisions[scenario] = {
+                "passes": scenario_passes,
+                "gates": gates,
+                "bounds": bounds,
+            }
+        minimum_trap_lower = min(trap_lowers)
+        decisions[candidate] = {
+            "passes": candidate_passes,
+            "minimum_trap_efficiency_lower": (
+                minimum_trap_lower
+            ),
+            "scenarios": scenario_decisions,
+        }
+        if candidate_passes:
+            passing.append(
+                (minimum_trap_lower, candidate)
+            )
+    passing.sort(key=lambda item: (-item[0], item[1]))
+    decisions["recommendation"] = (
+        passing[0][1] if passing else None
+    )
+    return decisions
+
+
+def _guard_radius_analysis(
+    indexed,
+    candidates,
+    scenarios,
+    seeds,
+    *,
+    bootstrap_seed,
+    bootstrap_replicates,
+    recommendation,
+):
+    radius_metrics = {
+        "primary": "guard_power",
+        "75": "guard_power_75",
+        "125": "guard_power_125",
+    }
+    candidate_results = {}
+    for candidate in sorted(candidates):
+        radius_results = {}
+        for radius, metric in radius_metrics.items():
+            scenario_results = {}
+            for scenario in scenarios:
+                differences = np.asarray(
+                    [
+                        float(
+                            indexed[
+                                (scenario, candidate, seed)
+                            ][metric]
+                        )
+                        - float(
+                            indexed[
+                                (scenario, "FOI", seed)
+                            ][metric]
+                        )
+                        for seed in seeds
+                    ]
+                )
+                bounds = paired_bootstrap_bounds(
+                    differences,
+                    replicates=bootstrap_replicates,
+                    seed=bootstrap_seed,
+                )
+                scenario_results[scenario] = {
+                    "reduces_guard_power": bounds["upper"] < 0,
+                    "bounds": bounds,
+                }
+            radius_results[radius] = {
+                "all_scenarios_reduce_guard_power": all(
+                    result["reduces_guard_power"]
+                    for result in scenario_results.values()
+                ),
+                "scenarios": scenario_results,
+            }
+        primary_conclusion = radius_results["primary"][
+            "all_scenarios_reduce_guard_power"
+        ]
+        radius_results["sensitive"] = any(
+            radius_results[radius][
+                "all_scenarios_reduce_guard_power"
+            ]
+            != primary_conclusion
+            for radius in ("75", "125")
+        )
+        candidate_results[candidate] = radius_results
+
+    candidate_specs = {
+        candidate.identity: candidate
+        for candidate in screening_candidates()
+    }
+    recommended_spec = candidate_specs.get(recommendation)
+    applies = bool(
+        recommended_spec is not None
+        and recommended_spec.objective is not None
+        and recommended_spec.objective.guard_weight > 0
+    )
+    sensitive = bool(
+        applies
+        and candidate_results[recommendation]["sensitive"]
+    )
+    return {
+        "applies_to_recommendation": applies,
+        "sensitive": sensitive,
+        "candidates": candidate_results,
     }
 
 
@@ -1360,69 +1565,51 @@ def confirm_candidates(
         for objective in expected_objectives
         if objective not in {"FOI", "RSS"}
     ]
-    decisions = {}
-    passing = []
-    for candidate in sorted(candidates):
-        scenario_decisions = {}
-        candidate_passes = True
-        trap_lowers = []
-        for scenario in expected_scenarios:
-            differences = _paired_differences(
-                indexed,
-                scenario,
-                candidate,
-                seeds,
-            )
-            bounds = {
-                name: paired_bootstrap_bounds(
-                    values,
-                    replicates=bootstrap_replicates,
-                    seed=bootstrap_seed,
-                )
-                for name, values in differences.items()
-            }
-            gates = {
-                "cosine": (
-                    bounds["cosine_decrease"]["upper"]
-                    <= COSINE_MARGIN
-                ),
-                "uniformity": (
-                    bounds["uniformity_increase"]["upper"]
-                    <= UNIFORMITY_MARGIN
-                ),
-                "vp": (
-                    bounds["vp_increase"]["upper"]
-                    <= VP_MARGIN
-                ),
-                "trap_efficiency": (
-                    bounds["trap_efficiency_gain"]["lower"]
-                    > 0
-                ),
-            }
-            scenario_passes = all(gates.values())
-            candidate_passes &= scenario_passes
-            trap_lowers.append(
-                bounds["trap_efficiency_gain"]["lower"]
-            )
-            scenario_decisions[scenario] = {
-                "passes": scenario_passes,
-                "gates": gates,
-                "bounds": bounds,
-            }
-        minimum_trap_lower = min(trap_lowers)
-        decisions[candidate] = {
-            "passes": candidate_passes,
-            "minimum_trap_efficiency_lower": (
-                minimum_trap_lower
-            ),
-            "scenarios": scenario_decisions,
-        }
-        if candidate_passes:
-            passing.append(
-                (minimum_trap_lower, candidate)
-            )
-    passing.sort(key=lambda item: (-item[0], item[1]))
-    decisions["recommendation"] = (
-        passing[0][1] if passing else None
+    decisions = _confirmation_analysis(
+        indexed,
+        candidates,
+        tuple(expected_scenarios),
+        seeds,
+        spot_suffix="",
+        bootstrap_seed=bootstrap_seed,
+        bootstrap_replicates=bootstrap_replicates,
     )
+    spot_75 = _confirmation_analysis(
+        indexed,
+        candidates,
+        tuple(expected_scenarios),
+        seeds,
+        spot_suffix="_75",
+        bootstrap_seed=bootstrap_seed,
+        bootstrap_replicates=bootstrap_replicates,
+    )
+    spot_125 = _confirmation_analysis(
+        indexed,
+        candidates,
+        tuple(expected_scenarios),
+        seeds,
+        spot_suffix="_125",
+        bootstrap_seed=bootstrap_seed,
+        bootstrap_replicates=bootstrap_replicates,
+    )
+    recommendation = decisions["recommendation"]
+    decisions["sensitivity"] = {
+        "spot_aperture": {
+            "75": spot_75,
+            "125": spot_125,
+            "sensitive": (
+                spot_75["recommendation"] != recommendation
+                or spot_125["recommendation"] != recommendation
+            ),
+        },
+        "guard_radius": _guard_radius_analysis(
+            indexed,
+            candidates,
+            tuple(expected_scenarios),
+            seeds,
+            bootstrap_seed=bootstrap_seed,
+            bootstrap_replicates=bootstrap_replicates,
+            recommendation=recommendation,
+        ),
+    }
     return decisions
