@@ -17,11 +17,18 @@ conjugate gradient, so for an exact CGM reproduction prefer ``"scipy"``.
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize
 
-from .losses import COST_GRAD, rss_cost_grad, foi_cost_grad
+from .forward import reproduce_intensity
+from .losses import COST_GRAD, prepared_cost_grad
+from .objectives import (
+    ObjectiveSpec,
+    ObjectiveStage,
+    prepare_objective,
+)
 
 # Scale-aware solver tolerances (see docs/INSIGHTS.md "Large-mask numerical
 # stability"). The RSS gradient magnitude shrinks with the farfield grid size
@@ -65,17 +72,52 @@ def initial_phase(n, seed, xp=np):
     return xp.asarray(phase)
 
 
+@dataclass(frozen=True)
+class _ResolvedStage:
+    objective: ObjectiveSpec
+    iterations: int
+
+
+def _resolve_objective_request(method, objective, stages, iters):
+    supplied = sum(
+        value is not None for value in (method, objective, stages)
+    )
+    if supplied > 1:
+        raise ValueError(
+            "method, objective, and stages are mutually exclusive"
+        )
+    if stages is not None:
+        if iters is not None:
+            raise ValueError(
+                "stages carry iterations; omit global iters"
+            )
+        stages = tuple(stages)
+        if not stages:
+            raise ValueError("stages must be nonempty")
+        return tuple(
+            _ResolvedStage(stage.objective, stage.iterations)
+            for stage in stages
+        )
+    selected = objective or ObjectiveSpec(base=method or "FOI")
+    iterations = 1000 if iters is None else int(iters)
+    if iterations < 0:
+        raise ValueError("iterations must be nonnegative")
+    return (_ResolvedStage(selected, iterations),)
+
+
 def design_cgh(
     target_centered,
     amp,
     oversample,
-    method="FOI",
+    method=None,
     seed=0,
     phase0=None,
-    iters=1000,
+    iters=None,
     backend="scipy",
     xp=np,
     return_info=False,
+    objective=None,
+    stages=None,
     **backend_kwargs,
 ):
     """Design a phase-only CGH for ``target_centered`` (centered intensity).
@@ -83,58 +125,159 @@ def design_cgh(
     Returns the optimized nearfield phase (n x n), wrapped to [0, 2pi).
     If ``return_info``, also returns a dict with cost history / solver result.
     """
-    if method not in COST_GRAD:
-        raise ValueError(f"unknown method {method!r}; use 'FOI' or 'RSS'.")
+    resolved_stages = _resolve_objective_request(
+        method,
+        objective,
+        stages,
+        iters,
+    )
     n = amp.shape[0]
-    T_nat = _normalize_target_natural(target_centered, method, xp=xp)
     if phase0 is None:
         phase0 = initial_phase(n, seed, xp=xp)
     else:
         phase0 = xp.asarray(phase0)
 
-    if backend == "scipy":
-        phase, info = _design_scipy(phase0, amp, T_nat, oversample, method, iters)
-    elif backend == "torch":
-        phase, info = _design_torch(phase0, amp, T_nat, oversample, method, iters, **backend_kwargs)
-    elif backend == "slmsuite":
-        phase, info = _design_slmsuite(target_centered, amp, oversample, method,
-                                       seed, iters, phase0=phase0, **backend_kwargs)
-    else:
-        raise ValueError(f"unknown backend {backend!r}.")
+    stage_infos = []
+    phase = phase0
+    for stage in resolved_stages:
+        spec = stage.objective
+        if backend == "scipy":
+            prepared = prepare_objective(
+                spec,
+                target_centered,
+                amp,
+                oversample,
+                "natural",
+            )
+            phase, stage_info = _design_scipy(
+                phase,
+                amp,
+                prepared,
+                oversample,
+                stage.iterations,
+            )
+        elif backend == "torch":
+            prepared = prepare_objective(
+                spec,
+                target_centered,
+                amp,
+                oversample,
+                "natural",
+            )
+            phase, stage_info = _design_torch(
+                phase,
+                amp,
+                prepared,
+                oversample,
+                stage.iterations,
+                **backend_kwargs,
+            )
+        elif backend == "slmsuite":
+            prepared = prepare_objective(
+                spec,
+                target_centered,
+                amp,
+                oversample,
+                "centered",
+            )
+            phase, stage_info = _design_slmsuite(
+                prepared,
+                amp,
+                oversample,
+                seed,
+                stage.iterations,
+                phase0=phase,
+                **backend_kwargs,
+            )
+        else:
+            raise ValueError(f"unknown backend {backend!r}.")
+        stage_info = dict(stage_info)
+        stage_info["objective"] = spec
+        stage_info["requested_iterations"] = stage.iterations
+        stage_infos.append(stage_info)
 
     phase = np.mod(phase, 2 * np.pi)
+    info = dict(stage_infos[-1])
+    info["stages"] = stage_infos
+    if backend == "scipy":
+        info["nit"] = sum(stage["nit"] for stage in stage_infos)
+        info["history"] = [
+            value
+            for stage in stage_infos
+            for value in stage["history"]
+        ]
+        for name in (
+            "objective_gradient_evaluations",
+            "forward_ffts",
+            "inverse_ffts",
+        ):
+            info[name] = sum(stage[name] for stage in stage_infos)
     if return_info:
         return phase, info
     return phase
 
 
-def _design_scipy(phase0, amp, T_nat, oversample, method, iters):
+def _design_scipy(phase0, amp, prepared, oversample, iters):
     n = amp.shape[0]
-    cost_grad = COST_GRAD[method]
     history = []
+    counts = {"objective_gradient_evaluations": 0}
+    cache = {
+        "x": None,
+        "value": None,
+        "gradient": None,
+        "intensity": None,
+    }
 
     def obj(x):
-        f, g = cost_grad(x.reshape(n, n), amp, T_nat, oversample, xp=np)
-        return float(f), np.asarray(g, dtype=np.float64).ravel()
+        if (
+            cache["x"] is not None
+            and np.array_equal(x, cache["x"])
+        ):
+            return cache["value"], cache["gradient"]
+        value, gradient, intensity = prepared_cost_grad(
+            x.reshape(n, n),
+            amp,
+            prepared,
+            oversample,
+            xp=np,
+            return_intensity=True,
+        )
+        counts["objective_gradient_evaluations"] += 1
+        cache["x"] = x.copy()
+        cache["value"] = float(value)
+        cache["gradient"] = np.asarray(
+            gradient,
+            dtype=np.float64,
+        ).ravel()
+        cache["intensity"] = intensity
+        return cache["value"], cache["gradient"]
 
-    def cb(xk):
+    def callback(xk):
         history.append(obj(xk)[0])
 
     x0 = np.asarray(phase0, dtype=np.float64).ravel()
     g0_inf = float(np.abs(obj(x0)[1]).max())
     gtol = _relative_gtol(g0_inf)
-    res = minimize(
+    result = minimize(
         obj,
         x0,
         jac=True,
         method="CG",
-        callback=cb,
+        callback=callback,
         options={"maxiter": int(iters), "gtol": gtol},
     )
-    phase = res.x.reshape(n, n)
-    info = {"final_cost": float(res.fun), "nit": int(res.nit), "history": history,
-            "result": res, "gtol": gtol, "g0_inf": g0_inf}
-    return phase, info
+    evaluations = counts["objective_gradient_evaluations"]
+    return result.x.reshape(n, n), {
+        "final_cost": float(result.fun),
+        "nit": int(result.nit),
+        "history": history,
+        "result": result,
+        "gtol": gtol,
+        "g0_inf": g0_inf,
+        "objective_gradient_evaluations": evaluations,
+        "forward_ffts": evaluations,
+        "inverse_ffts": evaluations,
+    }
 
 
 def design_cgh_dual(
@@ -153,24 +296,79 @@ def design_cgh_dual(
     if method not in COST_GRAD:
         raise ValueError(f"unknown method {method!r}; use 'FOI' or 'RSS'.")
     n = amp.shape[0]
-    T_rss = _normalize_target_natural(target_centered, "RSS")
-    T_foi = _normalize_target_natural(target_centered, "FOI")
-    T_active = T_rss if method == "RSS" else T_foi
+    prepared_rss = prepare_objective(
+        ObjectiveSpec(base="RSS"),
+        target_centered,
+        amp,
+        oversample,
+        "natural",
+    )
+    prepared_foi = prepare_objective(
+        ObjectiveSpec(base="FOI"),
+        target_centered,
+        amp,
+        oversample,
+        "natural",
+    )
+    prepared_active = (
+        prepared_rss if method == "RSS" else prepared_foi
+    )
     if phase0 is None:
         phase0 = initial_phase(n, seed)
     phase0 = np.asarray(phase0, dtype=np.float64)
 
-    cost_grad = COST_GRAD[method]
     rss_history, foi_history = [], []
+    counts = {
+        "objective_gradient_evaluations": 0,
+        "diagnostic_forward_ffts": 0,
+    }
+    cache = {
+        "x": None,
+        "value": None,
+        "gradient": None,
+        "intensity": None,
+    }
 
     def obj(x):
-        f, g = cost_grad(x.reshape(n, n), amp, T_active, oversample, xp=np)
-        return float(f), np.asarray(g, dtype=np.float64).ravel()
+        if (
+            cache["x"] is not None
+            and np.array_equal(x, cache["x"])
+        ):
+            return cache["value"], cache["gradient"]
+        value, gradient, intensity = prepared_cost_grad(
+            x.reshape(n, n),
+            amp,
+            prepared_active,
+            oversample,
+            xp=np,
+            return_intensity=True,
+        )
+        counts["objective_gradient_evaluations"] += 1
+        cache["x"] = x.copy()
+        cache["value"] = float(value)
+        cache["gradient"] = np.asarray(
+            gradient,
+            dtype=np.float64,
+        ).ravel()
+        cache["intensity"] = intensity
+        return cache["value"], cache["gradient"]
 
     def cb(xk):
-        p = xk.reshape(n, n)
-        rss_history.append(float(rss_cost_grad(p, amp, T_rss, oversample, xp=np)[0]))
-        foi_history.append(float(foi_cost_grad(p, amp, T_foi, oversample, xp=np)[0]))
+        if (
+            cache["x"] is not None
+            and np.array_equal(xk, cache["x"])
+        ):
+            intensity = cache["intensity"]
+        else:
+            intensity = reproduce_intensity(
+                xk.reshape(n, n),
+                amp,
+                oversample,
+                shift=False,
+            )
+            counts["diagnostic_forward_ffts"] += 1
+        rss_history.append(float(prepared_rss.value(intensity)))
+        foi_history.append(float(prepared_foi.value(intensity)))
 
     x0 = phase0.ravel()
     gtol = _relative_gtol(np.abs(obj(x0)[1]).max())
@@ -179,25 +377,51 @@ def design_cgh_dual(
         options={"maxiter": int(iters), "gtol": gtol},
     )
     phase = np.mod(res.x.reshape(n, n), 2 * np.pi)
+    evaluations = counts["objective_gradient_evaluations"]
+    diagnostic = counts["diagnostic_forward_ffts"]
     info = {
         "final_cost": float(res.fun), "nit": int(res.nit),
         "rss_history": rss_history, "foi_history": foi_history, "method": method,
+        "objective_gradient_evaluations": evaluations,
+        "diagnostic_forward_ffts": diagnostic,
+        "forward_ffts": evaluations + diagnostic,
+        "inverse_ffts": evaluations,
     }
     return phase, info
 
 
-def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimizer="Adam",
-                  adam_eps=ADAM_EPS, **_):
-    import torch
+def _design_torch(
+    phase0,
+    amp,
+    prepared,
+    oversample,
+    iters,
+    lr=0.1,
+    optimizer="Adam",
+    adam_eps=ADAM_EPS,
+    **_,
+):
+    try:
+        import torch
+    except ImportError as error:  # pragma: no cover - optional dependency
+        raise ImportError(
+            "torch backend requires the optional PyTorch dependency"
+        ) from error
 
     from .forward import _embed, _crop  # noqa: F401  (kept for parity / debugging)
+    from .objectives import TorchObjective
+
+    if TorchObjective is None:  # pragma: no cover - import guard
+        raise ImportError(
+            "torch backend requires the optional PyTorch dependency"
+        )
 
     n = amp.shape[0]
     m = n * oversample
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     amp_t = torch.as_tensor(np.asarray(amp), dtype=torch.float64, device=dev)
-    T_t = torch.as_tensor(np.asarray(T_nat), dtype=torch.float64, device=dev)
     phase_t = torch.as_tensor(np.asarray(phase0), dtype=torch.float64, device=dev).clone().requires_grad_(True)
+    objective = TorchObjective(prepared).to(dev)
 
     off = (m - n) // 2
 
@@ -207,12 +431,7 @@ def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimiz
         P[off:off + n, off:off + n] = psi
         Psi = torch.fft.fft2(P, norm="ortho")
         I = torch.abs(Psi) ** 2
-        if method == "FOI":
-            Itil = I / torch.linalg.vector_norm(I)
-            Ttil = T_t / torch.linalg.vector_norm(T_t)
-            return -torch.sum(Itil * Ttil)
-        else:  # RSS
-            return torch.sum((I - T_t) ** 2)
+        return objective(I)
 
     opt_class = getattr(torch.optim, optimizer)
     if optimizer == "LBFGS":
@@ -247,21 +466,45 @@ def _design_torch(phase0, amp, T_nat, oversample, method, iters, lr=0.1, optimiz
     return phase, {"final_cost": final}
 
 
-def _design_slmsuite(target_centered, amp, oversample, method, seed, iters,
-                     phase0=None, optimizer="Adam", lr=0.1, adam_eps=ADAM_EPS, **_):
+def _design_slmsuite(
+    prepared,
+    amp,
+    oversample,
+    seed,
+    iters,
+    phase0=None,
+    optimizer="Adam",
+    lr=0.1,
+    adam_eps=ADAM_EPS,
+    **_,
+):
     """Best-effort adapter onto slmsuite's experimental CG path (GPU-oriented).
 
     slmsuite's ``optimize_cg`` calls ``optimizer.step()`` without a closure, so
     closure-only optimizers (LBFGS) are unsupported here; Adam is the default and
     matches slmsuite's own CG configuration.
     """
-    from slmsuite.holography.algorithms import Hologram
-    from .losses import TORCH_LOSSES
+    try:
+        import torch
+        from slmsuite.holography.algorithms import Hologram
+    except ImportError as error:  # pragma: no cover - optional dependency
+        raise ImportError(
+            "slmsuite backend requires slmsuite and PyTorch"
+        ) from error
+
+    from .losses import _SlmsuiteObjective
+
+    if _SlmsuiteObjective is None:  # pragma: no cover - import guard
+        raise ImportError(
+            "slmsuite backend requires slmsuite and PyTorch"
+        )
 
     n = amp.shape[0]
     m = n * oversample
     # slmsuite target is an amplitude on the (centered) farfield grid of shape m x m.
-    target_amp = np.sqrt(np.asarray(target_centered, dtype=np.float64))
+    target_amp = np.sqrt(
+        np.asarray(prepared.target, dtype=np.float64)
+    )
     target_amp = np.pad(  # ensure m x m
         target_amp,
         [(0, m - target_amp.shape[0]), (0, m - target_amp.shape[1])],
@@ -277,10 +520,12 @@ def _design_slmsuite(target_centered, amp, oversample, method, seed, iters,
     opt_kwargs = {"lr": lr}
     if optimizer.startswith("Adam") or optimizer in ("NAdam", "RAdam", "Adamax"):
         opt_kwargs["eps"] = adam_eps
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    objective = _SlmsuiteObjective(prepared).to(device)
     holo.optimize(
         method="CG",
         maxiter=int(iters),
-        loss=TORCH_LOSSES[method](),
+        loss=objective,
         optimizer=optimizer,
         optimizer_kwargs=opt_kwargs,
         verbose=False,

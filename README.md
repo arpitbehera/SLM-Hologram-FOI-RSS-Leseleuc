@@ -28,9 +28,9 @@ non-square lattices (Fig 5), truncated-Gaussian illumination sweep (Table II).
 
 Scalar Fraunhofer forward model `Ψ = FFT(a·e^{iθ})`, `I = |Ψ|²` (unitary FFT,
 energy-conserving). Minimize the **FOI** cost `f = −Σ Ĩ_i T̃_i` (Euclidean-normed)
-— or the **RSS** baseline `Σ(I_i−T_i)²` — over the nearfield phase. Faithful
-conjugate-gradient via `scipy.optimize.minimize(method="CG")` with the analytic
-gradient
+— or the incident-power-normalized **RSS** baseline
+`Σ(I_i/P_inc−T_i)²` — over the nearfield phase. Faithful conjugate-gradient via
+`scipy.optimize.minimize(method="CG")` with the analytic gradient
 
 ```
 df/dθ_j = 2·Im[ conj(ψ_j) · crop_N( IFFT( (df/dI)·Ψ ) )_j ]
@@ -39,14 +39,178 @@ df/dθ_j = 2·Im[ conj(ψ_j) · crop_N( IFFT( (df/dI)·Ψ ) )_j ]
 (`df/dI = (−T̃ − f·Ĩ)/‖I‖₂` for FOI; verified to 4e-12 vs finite differences —
 note the sign of the `f` term differs from the paper's transcribed Eq. 4).
 
+## Efficiency-aware objectives
+
+`ObjectiveSpec` composes native FOI or RSS with independent, dimensionless terms
+for Trap efficiency, disjoint-Spot imbalance, and Guard power. Legacy calls
+remain valid:
+
+```python
+phase_foi = design_cgh(target, amp, oversample, method="FOI")
+phase_rss = design_cgh(target, amp, oversample, method="RSS")
+```
+
+Calibrate and freeze sparse measurement regions before composing an objective:
+
+```python
+from foitweezers import (
+    ObjectiveSpec,
+    build_pattern_roi,
+    build_target_regions,
+    calibrate_spot_aperture,
+    design_cgh,
+)
+
+spot_aperture = calibrate_spot_aperture(amp, oversample)
+airy_radius_px = spot_aperture.w0_px / spot_aperture.w0_over_rA
+pattern_roi = build_pattern_roi(
+    target.shape,
+    positions,
+    margin_px=airy_radius_px,
+)
+regions = build_target_regions(
+    target.shape,
+    positions,
+    spot_aperture=spot_aperture,
+    guard_radius_px=airy_radius_px,
+    pattern_roi=pattern_roi,
+)
+objective = ObjectiveSpec(
+    base="FOI",
+    regions=regions,
+    efficiency_weight=0.25,
+)
+phase = design_cgh(
+    target,
+    amp,
+    oversample,
+    objective=objective,
+)
+```
+
+Warm-started objective schedules use explicit `ObjectiveStage` entries. Each
+stage receives the preceding stage's continuous phase:
+
+```python
+from foitweezers import ObjectiveStage
+
+stages = (
+    ObjectiveStage(ObjectiveSpec(base="RSS"), iterations=20),
+    ObjectiveStage(
+        ObjectiveSpec(
+            base="FOI",
+            regions=regions,
+            efficiency_weight=0.25,
+        ),
+        iterations=40,
+    ),
+)
+phase = design_cgh(target, amp, oversample, stages=stages)
+```
+
+`method`, `objective`, and `stages` are mutually exclusive. EFOI and MULTI are
+benchmark/report labels derived from `ObjectiveSpec`; they are not public method
+aliases. Target-point overlap is a private, screening-only ablation.
+
+New metrics keep distinct physical meanings:
+
+- Pattern efficiency: incident-power fraction in the contiguous Pattern ROI.
+- Trap efficiency: incident-power fraction in the deduplicated Spot union.
+- Trap-region power: unnormalized power in that union.
+- Disjoint-Spot powers and uniformity: nearest-owner partition of overlapping
+  square Spot apertures.
+- Guard power: incident-power fraction in the nearby Guard region, excluding
+  every Spot region.
+- Out-of-Spot power: `1 - Trap efficiency` under unitary propagation.
+
+Normalized metrics require explicit incident power; they never infer it from a
+cropped image sum. Legacy `efficiency` and overlapping-window metrics remain
+available for reproduction compatibility.
+
+Evaluate every explicit region metric together, or import the individual
+functions from `foitweezers.metrics`:
+
+```python
+import numpy as np
+
+from foitweezers import reproduce_intensity
+from foitweezers.metrics import evaluate_objective_metrics
+
+intensity = reproduce_intensity(phase, amp, oversample, shift=True)
+incident_power = float(np.sum(np.abs(amp) ** 2))
+metrics = evaluate_objective_metrics(
+    intensity,
+    regions,
+    incident_power,
+)
+print(metrics["pattern_efficiency"], metrics["trap_efficiency"])
+```
+
+### Preregistered benchmark
+
+Screening evaluates all declared objective candidates, writes a mechanical
+selection record, then confirmation tests at most three selections with paired
+per-scenario bootstrap gates:
+
+```bash
+python scripts/benchmark_efficiency_objectives.py screen
+python scripts/benchmark_efficiency_objectives.py confirm
+```
+
+For a quick artifact smoke test:
+
+```bash
+python scripts/benchmark_efficiency_objectives.py screen \
+  --preset tiny --allow-dirty \
+  --output-dir outputs/efficiency_benchmark_smoke
+python scripts/benchmark_efficiency_objectives.py confirm \
+  --preset tiny --allow-dirty \
+  --output-dir outputs/efficiency_benchmark_smoke
+```
+
+Canonical confirmation requires a clean worktree and sequential `--jobs 1`.
+`--allow-dirty` produces exploratory diagnostics and never emits a
+recommendation. Any passing result is a small-mask numerical recommendation,
+not a full-scale or experimental claim.
+
+Generated artifacts are reproducible and remain under the gitignored `outputs/`
+tree:
+
+```text
+outputs/efficiency_benchmark/
+  manifest.json
+  summary.md
+  screening/
+    results.csv
+    selection.json
+    pareto_by_scenario.png
+    convergence_by_scenario.png
+    runtime_memory.png
+  confirmation/
+    results.csv
+    decisions.json
+    noninferiority.md
+    efficiency_gain_by_scenario.png
+    shape_deltas_by_scenario.png
+    pareto_by_scenario.png
+    runtime_memory.png
+```
+
+The CSV rows include complete explicit region metrics, optimizer and measurement
+FFT counts, wall time, and isolated peak-memory measurements. Confirmation
+reports repeat Spot-aperture and Guard-radius sensitivity checks and qualify any
+recommendation whose conclusion changes.
+
 ## Relationship to slmsuite
 
 `slmsuite` (vendored at `docs/refs/slmsuite`) is the framework for the GPU path,
 Zernike aberrations, spot fitting, and analysis. Its `Hologram.optimize(
-method="CG", loss=...)` accepts a custom torch loss — we plug in `FOILoss`
-(`src/foitweezers/losses.py`). Note slmsuite's `"CG"` is Adam gradient descent,
-not strict CGM, so the **`scipy` backend is the faithful reproduction**; the
-torch/slmsuite backends are the GPU-accelerated approximations.
+method="CG", loss=...)` accepts a custom torch loss; `design_cgh` supplies the
+prepared `_SlmsuiteObjective` adapter so legacy and structured objectives share
+the same semantics. `FOILoss` remains a lower-level legacy helper. Note
+slmsuite's `"CG"` is Adam gradient descent, not strict CGM, so the **`scipy`
+backend is the faithful reproduction**; the torch/slmsuite backends are the
+GPU-accelerated approximations.
 
 ## Install & run
 
@@ -61,6 +225,12 @@ python scripts/fig3.py   --preset tiny     # quick CPU smoke (minutes)
 python scripts/fig3.py   --preset tiny --illumination tophat  # previous flat-top default
 python scripts/run_all.py --preset tiny    # Fig1b + Fig3 + Table I -> outputs/
 ```
+
+The test suite covers forward-model energy conservation, FOI/RSS regressions,
+finite-difference gradients, PyTorch autodiff/backend parity, triangular targets,
+warm-started stages, calibrated Spot/Pattern/Guard regions, explicit efficiency
+metrics, objective validation, numerical stability, benchmark preregistration and
+selection gates, artifact lineage, and CLI smoke paths.
 
 ### Presets (runtime vs fidelity)
 
@@ -271,9 +441,12 @@ callback); chained `torch`/`slmsuite` runs still stage correctly but emit no plo
 ## Layout
 
 ```
-src/foitweezers/   config, forward, targets, losses, design, metrics, aberration, io
-scripts/           fig1b.py, fig3.py, table1.py, run_all.py, optimize_mask.py
-tests/             gradient/forward/metrics + torch autodiff checks
+src/foitweezers/   config, forward, targets, losses, objectives, design, metrics,
+                   benchmark, aberration, and I/O
+scripts/           figure/table reproduction, mask optimization, and the
+                   preregistered efficiency-objective benchmark
+tests/             forward/gradient/autodiff, lattice/staging, objective-region,
+                   efficiency-metric, benchmark-protocol, artifact, and CLI checks
 outputs/           generated figures, tables, arrays
 docs/refs/         papers + slmsuite reference checkout
 ```
